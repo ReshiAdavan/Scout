@@ -21,6 +21,9 @@ Put one nonempty literal per line in `keywords.txt`; CRLF files are accepted and
 
 ```sh
 ./mfind /path/to/project --keywords keywords.txt
+./mfind /path/to/project -C 2                      # pretty output with two lines of context
+./mfind /path/to/project --count                   # matches per file
+./mfind /path/to/project --files-with-matches
 ./mfind /path/to/project --ignore-case --whole-word --extension cpp
 ./mfind /path/to/project --format json --stats
 ./mfind /path/to/project --format csv
@@ -30,6 +33,8 @@ Put one nonempty literal per line in `keywords.txt`; CRLF files are accepted and
 ./mfind /path/to/project --cache /path/to/project/.cache/scout.index --index-mb 64
 ./mfind /path/to/project --require-all malloc --require-all throw
 ```
+
+On a terminal the default `pretty` format groups matches by file, prints each matching source line with every keyword highlighted in its own colour, trims long lines around the match, and ends with a summary such as `412 matches in 37 files (4,296 files searched, 0.21 s)`. `-C N`, `-A N` and `-B N` add surrounding lines (and select `pretty` when no format is given). When output is piped, the default stays `text`: one record per line, with newlines in the context shown as `\n`. See [terminal output](docs/changes/SC-26.md).
 
 One-shot search is now the default; existing daemon users should add `--watch`. Exit codes: **0** matches, **1** no matches, **2** error. Watch exits 0 on Ctrl-C/SIGTERM. Errors go to stderr. `--stats` adds JSON statistics on stderr. `--threads N` controls concurrent file jobs; `--color auto|always|never` controls text coloring. Machine formats contain no ANSI codes.
 

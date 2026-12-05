@@ -4,12 +4,15 @@
 #include "../helpers/searchHelper.h"
 #include "../helpers/cli.h"
 #include "../helpers/ranges.h"
+#include "../helpers/cacheSafety.h"
 #include <future>
 #include <map>
 #include <set>
 #include <tuple>
 #include <unistd.h>
 #include <limits>
+#include <cerrno>
+#include <sstream>
 
 inline std::vector<std::string> loadKeywords(const std::string& path) {
     std::ifstream file(path);
@@ -63,29 +66,39 @@ class SearchSession {
         input >> std::ws; if (!input.eof()) return;
         entries = std::move(loaded);
     }
-    void saveSnapshot(const std::string& path) const {
+    void saveSnapshot(const std::string& path, const std::vector<std::string>& protectedFiles) const {
         if (path.empty()) return;
         auto parent = std::filesystem::path(path).parent_path();
         if (!parent.empty()) std::filesystem::create_directories(parent);
         std::string pattern = path + ".tmp.XXXXXX";
         std::vector<char> name(pattern.begin(), pattern.end()); name.push_back(0);
         int fd = mkstemp(name.data()); if (fd < 0) throw std::runtime_error("Cannot create cache temporary file");
-        close(fd);
         try {
-            std::ofstream out(name.data(), std::ios::binary);
+            std::ostringstream out;
             out << "SCOUT3\n" << std::quoted(signature) << '\n' << entries.size() << '\n';
             for (const auto& entry : entries) {
                 out << std::quoted(entry.first) << ' ' << entry.second.hash << ' ' << entry.second.matches.size() << '\n';
                 for (const auto& m : entry.second.matches) out << m.byteOffset << ' ' << m.line << ' ' << m.column << ' ' << std::quoted(m.keyword) << ' ' << std::quoted(m.context) << ' ' << std::quoted(m.text) << ' ' << m.startLine << ' ' << m.startCharacter << ' ' << m.endLine << ' ' << m.endCharacter << ' ' << m.validUtf8 << '\n';
             }
-            out.close(); if (!out) throw std::runtime_error("Cannot save cache snapshot");
+            // Write through the descriptor mkstemp opened; never reopen the path.
+            const std::string data = out.str();
+            for (size_t written = 0; written < data.size();) {
+                const ssize_t n = ::write(fd, data.data() + written, data.size() - written);
+                if (n < 0) { if (errno == EINTR) continue; throw std::runtime_error("Cannot save cache snapshot"); }
+                written += static_cast<size_t>(n);
+            }
+            if (::close(fd) != 0) { fd = -1; throw std::runtime_error("Cannot save cache snapshot"); }
+            fd = -1;
+            // Re-check just before replacing: the destination may have changed since the scan started.
+            cachesafety::validateDestination(path, protectedFiles);
             std::filesystem::rename(name.data(), path);
-        } catch (...) { std::filesystem::remove(name.data()); throw; }
+        } catch (...) { if (fd >= 0) ::close(fd); std::filesystem::remove(name.data()); throw; }
     }
 public:
     size_t scannedFiles = 0, cacheHits = 0, scannedBytes = 0, retainedBytes = 0, evictedFiles = 0;
     std::vector<Match> scan(const Options& options, const std::vector<std::string>& words) try {
         scannedFiles = cacheHits = scannedBytes = 0;
+        cachesafety::validateDestination(options.cache, {options.keywords, options.config});
         std::ostringstream identity;
         identity << std::quoted(std::filesystem::absolute(options.root).lexically_normal().string()) << ' ' << options.ignoreCase << options.wholeWord;
         for (const auto& word : words) identity << ' ' << std::quoted(word);
@@ -101,10 +114,15 @@ public:
         ac.build();
         IgnoreRules ignore; ignore.loadFromFile((std::filesystem::path(options.root) / ".scoutignore").string());
         auto files = collectFiles(options.root, ignore);
+        // Scout's own files are never search input, however they are spelled (symlink, hard link, ../).
+        std::vector<cachesafety::FileId> ownFiles;
+        for (const auto& own : {options.keywords, options.cache, options.config}) {
+            cachesafety::FileId id{}; if (!own.empty() && cachesafety::fileId(own, id)) ownFiles.push_back(id);
+        }
         files.erase(std::remove_if(files.begin(), files.end(), [&](const std::string& path) {
-            if (std::filesystem::absolute(path).lexically_normal() == std::filesystem::absolute(options.keywords).lexically_normal()) return true;
-            if (!options.cache.empty() && std::filesystem::absolute(path).lexically_normal() == std::filesystem::absolute(options.cache).lexically_normal()) return true;
-            if (!options.config.empty() && std::filesystem::absolute(path).lexically_normal() == std::filesystem::absolute(options.config).lexically_normal()) return true;
+            cachesafety::FileId id{};
+            if (!ownFiles.empty() && cachesafety::fileId(path, id))
+                for (const auto& own : ownFiles) if (own.device == id.device && own.inode == id.inode) return true;
             return !options.extensions.empty() && std::find(options.extensions.begin(), options.extensions.end(), std::filesystem::path(path).extension().string()) == options.extensions.end();
         }), files.end());
         const std::set<std::string> live(files.begin(), files.end());
@@ -163,7 +181,7 @@ public:
         while (retainedBytes > options.indexBytes && !entries.empty()) {
             retainedBytes -= entryBytes(*entries.begin()); entries.erase(entries.begin()); ++evictedFiles;
         }
-        if (changedQuery || scannedFiles || previousEntries != entries.size()) saveSnapshot(options.cache);
+        if (changedQuery || scannedFiles || previousEntries != entries.size()) saveSnapshot(options.cache, {options.keywords, options.config});
         return results;
     } catch (const std::filesystem::filesystem_error& error) {
         if (error.code() == std::errc::no_such_file_or_directory) throw RetryScan(error.what());

@@ -37,7 +37,16 @@ with tempfile.TemporaryDirectory() as directory:
             if predicate(last): return last
         raise AssertionError(f'Timed out waiting for {what}; last frame:\n{last}')
 
-    def send(keys): os.write(fd, keys.encode()); time.sleep(0.15)
+    def drain(seconds):
+        # Keep reading the pty: macOS pty buffers are small, and a full buffer blocks the browser's redraws.
+        global buffer
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if select.select([fd], [], [], 0.02)[0]:
+                try: buffer += os.read(fd, 65536)
+                except OSError: return
+
+    def send(keys): os.write(fd, keys.encode()); drain(0.15)
 
     try:
         s = screen_after(lambda f: '3 matches in 2 files' in f, 'initial results')
@@ -51,7 +60,7 @@ with tempfile.TemporaryDirectory() as directory:
         screen_after(lambda f: '4 matches in 3 files' in f and '+1 added' in f and '+src/c.txt 1' in f, 'live update')
         send('j'); send('\r')  # selection stayed on b.txt after the filter, so j moves to c.txt
         deadline = time.monotonic() + 5
-        while not (root / 'opened').exists() and time.monotonic() < deadline: time.sleep(0.05)
+        while not (root / 'opened').exists() and time.monotonic() < deadline: drain(0.05)
         assert (root / 'opened').read_text().split() == ['+1', 'src/c.txt'], (root / 'opened').read_text()
         screen_after(lambda f: 'Scout browse' in f, 'redraw after editor')
         send('q')

@@ -11,6 +11,12 @@
 #include <tuple>
 #include <unistd.h>
 #include <limits>
+#include <atomic>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include "../helpers/fileSnapshot.h"
 #include <cerrno>
 #include <sstream>
 
@@ -94,7 +100,51 @@ class SearchSession {
             std::filesystem::rename(name.data(), path);
         } catch (...) { if (fd >= 0) ::close(fd); std::filesystem::remove(name.data()); throw; }
     }
+    std::unique_ptr<AhoCorasick> matcher;
+    std::vector<std::string> matcherWords;
+    bool matcherIgnoreCase = false;
+    // The compiled automaton is reused across watch rounds until the keywords or case option change.
+    const AhoCorasick& matcherFor(const std::vector<std::string>& words, bool caseInsensitive) {
+        if (!matcher || matcherWords != words || matcherIgnoreCase != caseInsensitive) {
+            auto fresh = std::make_unique<AhoCorasick>(caseInsensitive);
+            for (const auto& word : words) fresh->addKeyword(word);
+            fresh->build();
+            matcher = std::move(fresh); matcherWords = words; matcherIgnoreCase = caseInsensitive; ++matcherBuilds;
+        }
+        return *matcher;
+    }
+    static std::vector<Match> matchBuffer(const std::string& file, const std::string& text, const AhoCorasick& ac, bool wholeWord) {
+        const auto& patterns = ac.getKeywords();
+        std::vector<std::pair<size_t, uint32_t>> hits;
+        if (!patterns.empty()) ac.scan(text.data(), text.size(), [&](size_t start, uint32_t id) {
+            if (wholeWord) {
+                auto wordChar = [](unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; };
+                const size_t end = start + patterns[id].size();
+                if ((start && wordChar(text[start - 1])) || (end < text.size() && wordChar(text[end]))) return;
+            }
+            hits.emplace_back(start, id);
+        });
+        std::sort(hits.begin(), hits.end());
+        std::vector<Match> matches; matches.reserve(hits.size());
+        size_t line = 1, lineStart = 0, cursor = 0;
+        for (const auto& hit : hits) {
+            // Advance the line counter to the match start; hits are sorted, so this is one pass.
+            while (cursor < hit.first) {
+                const void* nl = std::memchr(text.data() + cursor, '\n', hit.first - cursor);
+                if (!nl) { cursor = hit.first; break; }
+                cursor = static_cast<const char*>(nl) - text.data() + 1; ++line; lineStart = cursor;
+            }
+            const auto& word = patterns[hit.second];
+            Match m{file, hit.first, word, extractContext(text, hit.first, word.size(), 30)};
+            m.line = line; m.column = hit.first - lineStart + 1;
+            m.text = text.substr(hit.first, word.size());
+            matches.push_back(std::move(m));
+        }
+        annotateRanges(matches, text);
+        return matches;
+    }
 public:
+    size_t matcherBuilds = 0;
     size_t scannedFiles = 0, cacheHits = 0, scannedBytes = 0, retainedBytes = 0, evictedFiles = 0;
     std::vector<Match> scan(const Options& options, const std::vector<std::string>& words) try {
         scannedFiles = cacheHits = scannedBytes = 0;
@@ -109,9 +159,7 @@ public:
         }
         const size_t previousEntries = entries.size();
         evictedFiles = 0;
-        AhoCorasick ac(options.ignoreCase);
-        for (const auto& word : words) ac.addKeyword(word);
-        ac.build();
+        const AhoCorasick& ac = matcherFor(words, options.ignoreCase);
         IgnoreRules ignore; ignore.loadFromFile((std::filesystem::path(options.root) / ".scoutignore").string());
         auto files = collectFiles(options.root, ignore);
         // Scout's own files are never search input, however they are spelled (symlink, hard link, ../).
@@ -128,49 +176,41 @@ public:
         const std::set<std::string> live(files.begin(), files.end());
         for (auto it = entries.begin(); it != entries.end();) { if (!live.count(it->first)) it = entries.erase(it); else ++it; }
         std::vector<Match> results;
-        for (size_t start = 0; start < files.size(); start += options.threads) {
-            using Result = std::pair<std::string, Entry>;
-            std::vector<std::future<Result>> jobs;
-            for (size_t i = start; i < std::min(files.size(), start + options.threads); ++i) {
-                const auto& file = files[i]; const auto hash = FileCache::fingerprint(file);
-                auto cached = entries.find(file);
-                if (cached != entries.end() && cached->second.hash == hash) { ++cacheHits; continue; }
-                ++scannedFiles; scannedBytes += std::filesystem::file_size(file);
-                jobs.push_back(std::async(std::launch::async, [&, file, hash] {
-                    auto matches = searchFile(file, ac);
-                    std::ifstream input(file, std::ios::binary);
-                    if (!input) {
-                        std::error_code error;
-                        if (!std::filesystem::exists(file, error) && !error) throw RetryScan("File disappeared during scan: " + file);
-                        throw std::runtime_error("Cannot read: " + file);
-                    }
-                    std::string text((std::istreambuf_iterator<char>(input)), {});
-                    if (input.bad()) throw std::runtime_error("Read failed: " + file);
-                    if (FileCache::fingerprint(file) != hash) throw RetryScan("File changed during scan: " + file);
-                    for (const auto& match : matches) {
-                        if (match.byteOffset > text.size() || match.keyword.size() > text.size() - match.byteOffset)
-                            throw RetryScan("File shrank during scan: " + file);
-                    }
-                    if (options.wholeWord) {
-                        auto wordChar = [](unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; };
-                        matches.erase(std::remove_if(matches.begin(), matches.end(), [&](const Match& m) {
-                            const size_t end = m.byteOffset + m.keyword.size();
-                            return (m.byteOffset && wordChar(text[m.byteOffset - 1])) || (end < text.size() && wordChar(text[end]));
-                        }), matches.end());
-                    }
-                    std::vector<size_t> lines{0};
-                    for (size_t pos = 0; pos < text.size(); ++pos) if (text[pos] == '\n') lines.push_back(pos + 1);
-                    for (auto& match : matches) {
-                        auto line = std::upper_bound(lines.begin(), lines.end(), match.byteOffset) - lines.begin() - 1;
-                        match.line = line + 1; match.column = match.byteOffset - lines[line] + 1;
-                        match.text = text.substr(match.byteOffset, match.keyword.size());
-                    }
-                    annotateRanges(matches, text);
-                    if (FileCache::fingerprint(file) != hash) throw RetryScan("File changed during scan: " + file);
-                    return Result{file, Entry{hash, std::move(matches)}};
-                }));
+        // One bounded pool of workers pulls files in order. Each worker reads a file once and
+        // derives the fingerprint, matches and coordinates from that single buffer.
+        struct Slot { bool hit = false, scanned = false; size_t bytes = 0; Entry entry; };
+        std::vector<Slot> slots(files.size());
+        std::atomic<size_t> next{0};
+        std::atomic<bool> failed{false};
+        std::exception_ptr failure; std::mutex failureMutex;
+        auto work = [&] {
+            std::string buffer;
+            for (size_t i; !failed && (i = next.fetch_add(1)) < files.size();) {
+                try {
+                    const auto& file = files[i];
+                    readSnapshot(file, buffer);
+                    const uint64_t hash = fingerprintBytes(buffer.data(), buffer.size());
+                    auto cached = entries.find(file);
+                    if (cached != entries.end() && cached->second.hash == hash) { slots[i].hit = true; continue; }
+                    slots[i].scanned = true; slots[i].bytes = buffer.size();
+                    slots[i].entry = Entry{hash, matchBuffer(file, buffer, ac, options.wholeWord)};
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(failureMutex);
+                    if (!failure) failure = std::current_exception();
+                    failed = true;
+                }
             }
-            for (auto& job : jobs) { auto result = job.get(); entries[result.first] = std::move(result.second); }
+        };
+        const size_t workers = std::max<size_t>(1, std::min(options.threads, files.size()));
+        std::vector<std::thread> pool;
+        for (size_t t = 1; t < workers; ++t) pool.emplace_back(work);
+        work();
+        for (auto& thread : pool) thread.join();
+        if (failure) std::rethrow_exception(failure);
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (slots[i].hit) { ++cacheHits; continue; }
+            ++scannedFiles; scannedBytes += slots[i].bytes;
+            entries[files[i]] = std::move(slots[i].entry);
         }
         for (const auto& entry : entries) results.insert(results.end(), entry.second.matches.begin(), entry.second.matches.end());
         std::sort(results.begin(), results.end(), [](const Match& a, const Match& b) {

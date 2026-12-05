@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include "helpers/configReload.h"
 #include "helpers/pretty.h"
+#include "helpers/browse.h"
 volatile std::sig_atomic_t running = 1;
 void signalHandler(int) { running = 0; }
 int main(int argc, char** argv) {
@@ -26,8 +27,8 @@ int main(int argc, char** argv) {
                 "  --config FILE --profile NAME   use a named search profile\n"
                 "\n"
                 "Matching\n"
-                "  --ignore-case            fold ASCII A-Z\n"
-                "  --whole-word             require ASCII word boundaries\n"
+                "  --ignore-case            fold case (ASCII A-Z, or Unicode with --tokenizer unicode)\n"
+                "  --whole-word             require word boundaries (per tokenizer)\n"
                 "  --match-mode MODE        all | longest-per-start | leftmost-longest\n"
                 "  --extension EXT          only search EXT files (repeatable)\n"
                 "  --require-all ID | --require-any ID   keep files containing all/any IDs (repeatable)\n"
@@ -41,6 +42,15 @@ int main(int argc, char** argv) {
                 "  --color auto|always|never\n"
                 "  --stats                  JSON statistics on stderr\n"
                 "\n"
+                "Tokenizers\n"
+                "  --tokenizer NAME         bytes (default) | unicode | ident\n"
+                "                           unicode: Unicode case folding and word boundaries\n"
+                "                           ident: getUserName also finds get_user_name, GET-USER-NAME\n"
+                "  --subword                with ident: match whole camelCase/snake/kebab parts\n"
+                "\n"
+                "Interactive\n"
+                "  --browse                 full-screen browser with live updates (j/k, n/N, /, Enter, q)\n"
+                "\n"
                 "Watching and caching\n"
                 "  --watch [--poll-ms N]    re-search on changes and print added/removed matches\n"
                 "  --cache FILE             reuse results across runs (Scout snapshot files only)\n"
@@ -52,12 +62,14 @@ int main(int argc, char** argv) {
                 "  mfind . --ignore-case --whole-word --extension cpp --count\n"
                 "  mfind --config scout.conf --profile migration --format json\n"
                 "  mfind src --watch --format jsonl\n"
+                "  mfind src --tokenizer ident --keywords old-apis.txt --browse\n"
                 "\n"
                 "Exit codes: 0 matches, 1 no matches, 2 error; watch exits 0 on interrupt.\n";
             return 0;
         }
         if (options.version) { std::cout << "Scout 0.3\n"; return 0; }
         std::signal(SIGINT, signalHandler); std::signal(SIGTERM, signalHandler);
+        if (options.browse) { browse::stopFlag = &running; return browse::runBrowse(argc, argv, loadConfig(argc, argv, false)); }
         SearchSession session;
         std::vector<Match> previous;
         // Strict on the first load: a bad configuration at startup is an error in every mode.
@@ -67,29 +79,13 @@ int main(int argc, char** argv) {
         bool firstRound = true;
         while (running) {
             const auto started = std::chrono::steady_clock::now();
-            if (!firstRound) {
-                // Watch reloads are transactional: a candidate replaces the active configuration only
-                // when it is complete, valid and unchanged across a short settle read.
-                try {
-                    Config candidate = loadConfig(argc, argv, true);
-                    if (configKey(candidate) != configKey(active)) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                        Config confirm = loadConfig(argc, argv, true);
-                        if (configKey(confirm) == configKey(candidate)) active = std::move(confirm);
-                    }
-                    if (!configError.empty()) { std::cerr << "mfind: configuration recovered\n"; configError.clear(); }
-                } catch (const std::exception& error) {
-                    if (configError != error.what()) {
-                        std::cerr << "mfind: keeping last valid configuration: " << error.what() << '\n';
-                        configError = error.what();
-                    }
-                }
-            }
+            if (!firstRound)
+                reloadConfig(argc, argv, active, configError, [](const std::string& message) { std::cerr << "mfind: " << message << '\n'; });
             firstRound = false;
             options = active.options;
             const auto& words = active.words;
             std::vector<Match> matches;
-            try { matches = selectMatches(session.scan(options, words), options.matchMode, words); }
+            try { matches = runRound(session, active); }
             catch (const RetryScan& error) {
                 if (!options.watch) throw;
                 std::cerr << "mfind: retrying changed filesystem snapshot: " << error.what() << '\n';
@@ -97,14 +93,6 @@ int main(int argc, char** argv) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(std::min<size_t>(50, options.pollMs - waited)));
                 continue;
             }
-            if (!options.rules.empty()) {
-                std::vector<Match> labeled;
-                for (const auto& match : matches) for (const auto& rule : options.rules) if (rule.pattern == match.keyword) {
-                    auto copy = match; copy.id = rule.id; copy.tag = rule.tag; labeled.push_back(std::move(copy));
-                }
-                matches = std::move(labeled);
-            }
-            matches = queryFiles(matches, options, words);
             if (options.watch) { printChanges(previous, matches, options); previous = matches; }
             else if (options.countOnly || options.filesOnly) pretty::printSummaryLines(matches, options);
             else if (options.format == "pretty") {

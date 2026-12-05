@@ -56,6 +56,10 @@ One-shot search is now the default; existing daemon users should add `--watch`. 
 
 JSON returns `{ "matches": [...] }`; CSV includes a header; JSONL emits one record per match. In watch mode JSONL emits `{ "event": "added"|"removed", "match": ... }`. Unchanged rounds are quiet. Context/label changes produce removal/addition events. Watch supports text, editor and JSONL formats.
 
+## Interactive browsing
+
+`./mfind src --browse` opens a full-screen browser: matching files on the left, the selected file with highlighted matches on the right, live updates as files change, `/` to filter, Enter to open the match in `$EDITOR`. See [browse mode](docs/changes/SC-29.md).
+
 ## Profiles
 
 ```text

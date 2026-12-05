@@ -4,6 +4,11 @@
 #include "cli.h"
 #include <set>
 #include <sstream>
+#include <chrono>
+#include <iostream>
+#include <thread>
+#include "matchView.h"
+#include "statistics.h"
 
 struct Config {
     Options options;
@@ -33,4 +38,39 @@ inline std::string configKey(const Config& config) {
     for (const auto& r : o.rules) key << " r" << std::quoted(r.id) << std::quoted(r.tag) << std::quoted(r.pattern);
     for (const auto& w : config.words) key << " w" << std::quoted(w);
     return key.str();
+}
+
+// Watch-style transactional reload. Returns true when a new configuration became active.
+// Errors keep `active` unchanged; `error` holds the current error state so each distinct
+// failure is reported once by `report`.
+template <class Report>
+inline bool reloadConfig(int argc, char** argv, Config& active, std::string& error, Report&& report) {
+    try {
+        Config candidate = loadConfig(argc, argv, true);
+        bool changed = false;
+        if (configKey(candidate) != configKey(active)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            Config confirm = loadConfig(argc, argv, true);
+            if (configKey(confirm) == configKey(candidate)) { active = std::move(confirm); changed = true; }
+        }
+        if (!error.empty()) { report("configuration recovered"); error.clear(); }
+        return changed;
+    } catch (const std::exception& failure) {
+        if (error != failure.what()) { report(std::string("keeping last valid configuration: ") + failure.what()); error = failure.what(); }
+        return false;
+    }
+}
+
+// One search round: scan, priority selection, profile labels and file predicates.
+inline std::vector<Match> runRound(SearchSession& session, const Config& config) {
+    const auto& options = config.options;
+    auto matches = selectMatches(session.scan(options, config.words), options.matchMode, config.words);
+    if (!options.rules.empty()) {
+        std::vector<Match> labeled;
+        for (const auto& match : matches) for (const auto& rule : options.rules) if (rule.pattern == match.keyword) {
+            auto copy = match; copy.id = rule.id; copy.tag = rule.tag; labeled.push_back(std::move(copy));
+        }
+        matches = std::move(labeled);
+    }
+    return queryFiles(matches, options, config.words);
 }

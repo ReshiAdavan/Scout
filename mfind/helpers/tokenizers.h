@@ -149,11 +149,14 @@ inline void normalizeIdent(const std::string& in, Normalized& out) {
 }
 
 inline void normalize(Kind kind, const std::string& in, Normalized& out) {
+    if (in.size() >= UINT32_MAX) throw std::runtime_error("File too large for the unicode/ident tokenizers (4 GiB limit)");
     if (kind == Kind::Ident) normalizeIdent(in, out);
     else normalizeUnicodeFold(in, out);
 }
 
 inline std::string normalizeKeyword(Kind kind, const std::string& keyword) {
+    if (kind == Kind::Unicode)
+        for (size_t i = 0; i < keyword.size();) { const size_t n = utf8Length(keyword, i); if (!n) throw std::runtime_error("Keyword is not valid UTF-8: " + keyword); i += n; }
     Normalized n; normalize(kind, keyword, n);
     if (n.text.empty()) throw std::runtime_error("Keyword is empty after tokenization: " + keyword);
     return n.text;

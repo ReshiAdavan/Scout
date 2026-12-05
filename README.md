@@ -21,6 +21,9 @@ Put one nonempty literal per line in `keywords.txt`; CRLF files are accepted and
 
 ```sh
 ./mfind /path/to/project --keywords keywords.txt
+./mfind /path/to/project -C 2                      # pretty output with two lines of context
+./mfind /path/to/project --count                   # matches per file
+./mfind /path/to/project --files-with-matches
 ./mfind /path/to/project --ignore-case --whole-word --extension cpp
 ./mfind /path/to/project --format json --stats
 ./mfind /path/to/project --format csv
@@ -31,13 +34,19 @@ Put one nonempty literal per line in `keywords.txt`; CRLF files are accepted and
 ./mfind /path/to/project --require-all malloc --require-all throw
 ```
 
+On a terminal the default `pretty` format groups matches by file, prints each matching source line with every keyword highlighted in its own colour, trims long lines around the match, and ends with a summary such as `412 matches in 37 files (4,296 files searched, 0.21 s)`. `-C N`, `-A N` and `-B N` add surrounding lines (and select `pretty` when no format is given). When output is piped, the default stays `text`: one record per line, with newlines in the context shown as `\n`. See [terminal output](docs/changes/SC-26.md).
+
 One-shot search is now the default; existing daemon users should add `--watch`. Exit codes: **0** matches, **1** no matches, **2** error. Watch exits 0 on Ctrl-C/SIGTERM. Errors go to stderr. `--stats` adds JSON statistics on stderr. `--threads N` controls concurrent file jobs; `--color auto|always|never` controls text coloring. Machine formats contain no ANSI codes.
 
 `--require-all ID` / `--require-any ID` are repeatable, mutually exclusive file predicates. IDs are literal keywords in plain files or configured IDs in profiles. Predicates run after match selection; accepted files emit all their selected matches.
 
 ## Matching and coordinates
 
-- `--ignore-case` folds ASCII A–Z only; original bytes/offsets are preserved.
+- `--tokenizer bytes|unicode|ident` selects how text is normalized before matching ([ADR-002](docs/adrs/ADR-002-tokenizers.md), [details](docs/changes/SC-28.md)). Offsets, lines, columns and `text` always refer to the original bytes.
+  - `bytes` (default): the ASCII rules below.
+  - `unicode`: `--ignore-case` uses Unicode simple case folding (`café` matches `CAFÉ`, `σοφία` matches `ΣΟΦΊΑ`); `--whole-word` uses Unicode letters, marks, digits and connector punctuation.
+  - `ident`: one keyword matches every spelling of an identifier: `getUserName` finds `get_user_name`, `GetUserName`, `GET-USER-NAME`. `--whole-word` requires identifier edges and `--subword` requires camelCase/snake/kebab sub-word edges (`user` in `getUserName` but not `superuser`).
+- `--ignore-case` folds ASCII A–Z only with the default tokenizer; original bytes/offsets are preserved.
 - `--whole-word` treats ASCII letters, digits and underscore as word bytes.
 - `--match-mode all` keeps every match (default).
 - `--match-mode longest-per-start` keeps the longest match at each starting byte.
@@ -46,6 +55,10 @@ One-shot search is now the default; existing daemon users should add `--watch`. 
 - `--format lsp` emits batch Location-shaped JSON with encoded file URIs and zero-based UTF-16 ranges, handling LF, CRLF and CR. It is an output adapter, not a language server. Invalid UTF-8 match boundaries fail explicitly.
 
 JSON returns `{ "matches": [...] }`; CSV includes a header; JSONL emits one record per match. In watch mode JSONL emits `{ "event": "added"|"removed", "match": ... }`. Unchanged rounds are quiet. Context/label changes produce removal/addition events. Watch supports text, editor and JSONL formats.
+
+## Interactive browsing
+
+`./mfind src --browse` opens a full-screen browser: matching files on the left, the selected file with highlighted matches on the right, live updates as files change, `/` to filter, Enter to open the match in `$EDITOR`. See [browse mode](docs/changes/SC-29.md).
 
 ## Profiles
 
@@ -57,6 +70,7 @@ extension ".cpp"
 ignore-case false
 whole-word true
 match-mode "all"
+tokenizer "ident"
 keyword "legacy-client" "migration" "OldClient"
 keyword "old-call" "deprecated-api" "old_call"
 ```

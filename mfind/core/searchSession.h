@@ -4,12 +4,22 @@
 #include "../helpers/searchHelper.h"
 #include "../helpers/cli.h"
 #include "../helpers/ranges.h"
+#include "../helpers/cacheSafety.h"
 #include <future>
 #include <map>
 #include <set>
 #include <tuple>
 #include <unistd.h>
 #include <limits>
+#include <atomic>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include "../helpers/fileSnapshot.h"
+#include "../helpers/tokenizers.h"
+#include <cerrno>
+#include <sstream>
 
 inline std::vector<std::string> loadKeywords(const std::string& path) {
     std::ifstream file(path);
@@ -51,7 +61,8 @@ class SearchSession {
                 if (!(input >> m.byteOffset >> m.line >> m.column >> std::quoted(m.keyword) >> std::quoted(m.context) >> std::quoted(m.text) >> m.startLine >> m.startCharacter >> m.endLine >> m.endCharacter >> m.validUtf8)) return;
                 if (std::find(keywords.begin(), keywords.end(), m.keyword) == keywords.end()) return;
                 if (m.endLine < m.startLine || (m.endLine == m.startLine && m.endCharacter < m.startCharacter)) return;
-                if (!m.line || !m.column || m.keyword.empty() || m.keyword.size() > 1048576 || m.context.size() > 1048576 || m.text.size() != m.keyword.size() || m.byteOffset > std::numeric_limits<size_t>::max() - m.keyword.size()) return;
+                if (!m.line || !m.column || m.keyword.empty() || m.keyword.size() > 1048576 || m.context.size() > 1048576 || m.text.empty() || m.text.size() > 1048576 || m.byteOffset > std::numeric_limits<size_t>::max() - m.text.size()) return;
+                if (m.text.size() != m.keyword.size()) m.length = m.text.size();
                 total += sizeof(Match) + m.file.capacity() + m.keyword.capacity() + m.context.capacity() + m.text.capacity();
                 if (total > budget) return;
                 entry.matches.push_back(std::move(m));
@@ -63,96 +74,164 @@ class SearchSession {
         input >> std::ws; if (!input.eof()) return;
         entries = std::move(loaded);
     }
-    void saveSnapshot(const std::string& path) const {
+    void saveSnapshot(const std::string& path, const std::vector<std::string>& protectedFiles) const {
         if (path.empty()) return;
         auto parent = std::filesystem::path(path).parent_path();
         if (!parent.empty()) std::filesystem::create_directories(parent);
         std::string pattern = path + ".tmp.XXXXXX";
         std::vector<char> name(pattern.begin(), pattern.end()); name.push_back(0);
         int fd = mkstemp(name.data()); if (fd < 0) throw std::runtime_error("Cannot create cache temporary file");
-        close(fd);
         try {
-            std::ofstream out(name.data(), std::ios::binary);
+            std::ostringstream out;
             out << "SCOUT3\n" << std::quoted(signature) << '\n' << entries.size() << '\n';
             for (const auto& entry : entries) {
                 out << std::quoted(entry.first) << ' ' << entry.second.hash << ' ' << entry.second.matches.size() << '\n';
                 for (const auto& m : entry.second.matches) out << m.byteOffset << ' ' << m.line << ' ' << m.column << ' ' << std::quoted(m.keyword) << ' ' << std::quoted(m.context) << ' ' << std::quoted(m.text) << ' ' << m.startLine << ' ' << m.startCharacter << ' ' << m.endLine << ' ' << m.endCharacter << ' ' << m.validUtf8 << '\n';
             }
-            out.close(); if (!out) throw std::runtime_error("Cannot save cache snapshot");
+            // Write through the descriptor mkstemp opened; never reopen the path.
+            const std::string data = out.str();
+            for (size_t written = 0; written < data.size();) {
+                const ssize_t n = ::write(fd, data.data() + written, data.size() - written);
+                if (n < 0) { if (errno == EINTR) continue; throw std::runtime_error("Cannot save cache snapshot"); }
+                written += static_cast<size_t>(n);
+            }
+            if (::close(fd) != 0) { fd = -1; throw std::runtime_error("Cannot save cache snapshot"); }
+            fd = -1;
+            // Re-check just before replacing: the destination may have changed since the scan started.
+            cachesafety::validateDestination(path, protectedFiles);
             std::filesystem::rename(name.data(), path);
-        } catch (...) { std::filesystem::remove(name.data()); throw; }
+        } catch (...) { if (fd >= 0) ::close(fd); std::filesystem::remove(name.data()); throw; }
+    }
+    std::unique_ptr<AhoCorasick> matcher;
+    std::vector<std::string> matcherWords;
+    bool matcherIgnoreCase = false;
+    tok::Kind matcherKind = tok::Kind::Bytes;
+    // True when the matcher runs on a normalized copy of each file rather than the raw bytes.
+    static bool normalizes(tok::Kind kind, bool ignoreCase) {
+        return kind == tok::Kind::Ident || (kind == tok::Kind::Unicode && ignoreCase);
+    }
+    // The compiled automaton is reused across watch rounds until the keywords, case option or tokenizer change.
+    // Pattern ids always index `words`; normalized patterns are added in the same order.
+    const AhoCorasick& matcherFor(const std::vector<std::string>& words, bool caseInsensitive, tok::Kind kind) {
+        if (!matcher || matcherWords != words || matcherIgnoreCase != caseInsensitive || matcherKind != kind) {
+            const bool normalized = normalizes(kind, caseInsensitive);
+            auto fresh = std::make_unique<AhoCorasick>(kind == tok::Kind::Bytes && caseInsensitive);
+            for (const auto& word : words) fresh->addKeyword(normalized ? tok::normalizeKeyword(kind, word) : word);
+            fresh->build();
+            matcher = std::move(fresh); matcherWords = words; matcherIgnoreCase = caseInsensitive; matcherKind = kind; ++matcherBuilds;
+        }
+        return *matcher;
+    }
+    std::vector<Match> matchBuffer(const std::string& file, const std::string& text, const AhoCorasick& ac, tok::Kind kind,
+                                   const Options& options, tok::Normalized& normalized) const {
+        const auto& patterns = ac.getKeywords();  // as scanned (normalized when the tokenizer normalizes)
+        struct Hit { size_t start, end; uint32_t id; };
+        std::vector<Hit> hits;
+        if (!patterns.empty()) {
+            if (normalizes(kind, options.ignoreCase)) {
+                tok::normalize(kind, text, normalized);
+                ac.scan(normalized.text.data(), normalized.text.size(), [&](size_t start, uint32_t id) {
+                    const size_t s = normalized.from[start], e = normalized.to[start + patterns[id].size() - 1];
+                    if (tok::acceptSpan(kind, text, s, e, options.wholeWord, options.subword)) hits.push_back({s, e, id});
+                });
+            } else {
+                ac.scan(text.data(), text.size(), [&](size_t start, uint32_t id) {
+                    const size_t end = start + patterns[id].size();
+                    if (tok::acceptSpan(kind, text, start, end, options.wholeWord, options.subword)) hits.push_back({start, end, id});
+                });
+            }
+        }
+        std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.start != b.start ? a.start < b.start : a.id < b.id; });
+        std::vector<Match> matches; matches.reserve(hits.size());
+        size_t line = 1, lineStart = 0, cursor = 0;
+        for (const auto& hit : hits) {
+            // Advance the line counter to the match start; hits are sorted, so this is one pass.
+            while (cursor < hit.start) {
+                const void* nl = std::memchr(text.data() + cursor, '\n', hit.start - cursor);
+                if (!nl) { cursor = hit.start; break; }
+                cursor = static_cast<const char*>(nl) - text.data() + 1; ++line; lineStart = cursor;
+            }
+            const auto& word = matcherWords[hit.id];
+            const size_t length = hit.end - hit.start;
+            Match m{file, hit.start, word, extractContext(text, hit.start, length, 30)};
+            m.line = line; m.column = hit.start - lineStart + 1;
+            m.text = text.substr(hit.start, length);
+            if (length != word.size()) m.length = length;
+            matches.push_back(std::move(m));
+        }
+        annotateRanges(matches, text);
+        return matches;
     }
 public:
+    size_t matcherBuilds = 0;
     size_t scannedFiles = 0, cacheHits = 0, scannedBytes = 0, retainedBytes = 0, evictedFiles = 0;
     std::vector<Match> scan(const Options& options, const std::vector<std::string>& words) try {
         scannedFiles = cacheHits = scannedBytes = 0;
+        cachesafety::validateDestination(options.cache, {options.keywords, options.config});
         std::ostringstream identity;
-        identity << std::quoted(std::filesystem::absolute(options.root).lexically_normal().string()) << ' ' << options.ignoreCase << options.wholeWord;
+        identity << std::quoted(std::filesystem::absolute(options.root).lexically_normal().string()) << ' ' << options.ignoreCase << options.wholeWord << ' ' << options.tokenizer << options.subword;
         for (const auto& word : words) identity << ' ' << std::quoted(word);
-        const bool changedQuery = signature != identity.str() || ignoreCase != options.ignoreCase || wholeWord != options.wholeWord;
+        const bool changedQuery = signature != identity.str();
         if (changedQuery) {
             entries.clear(); keywords = words; ignoreCase = options.ignoreCase; wholeWord = options.wholeWord;
             signature = identity.str(); loadSnapshot(options.cache, signature, options.indexBytes);
         }
         const size_t previousEntries = entries.size();
         evictedFiles = 0;
-        AhoCorasick ac(options.ignoreCase);
-        for (const auto& word : words) ac.addKeyword(word);
-        ac.build();
+        const tok::Kind kind = tok::parse(options.tokenizer);
+        const AhoCorasick& ac = matcherFor(words, options.ignoreCase, kind);
         IgnoreRules ignore; ignore.loadFromFile((std::filesystem::path(options.root) / ".scoutignore").string());
         auto files = collectFiles(options.root, ignore);
+        // Scout's own files are never search input, however they are spelled (symlink, hard link, ../).
+        std::vector<cachesafety::FileId> ownFiles;
+        for (const auto& own : {options.keywords, options.cache, options.config}) {
+            cachesafety::FileId id{}; if (!own.empty() && cachesafety::fileId(own, id)) ownFiles.push_back(id);
+        }
         files.erase(std::remove_if(files.begin(), files.end(), [&](const std::string& path) {
-            if (std::filesystem::absolute(path).lexically_normal() == std::filesystem::absolute(options.keywords).lexically_normal()) return true;
-            if (!options.cache.empty() && std::filesystem::absolute(path).lexically_normal() == std::filesystem::absolute(options.cache).lexically_normal()) return true;
-            if (!options.config.empty() && std::filesystem::absolute(path).lexically_normal() == std::filesystem::absolute(options.config).lexically_normal()) return true;
+            cachesafety::FileId id{};
+            if (!ownFiles.empty() && cachesafety::fileId(path, id))
+                for (const auto& own : ownFiles) if (own.device == id.device && own.inode == id.inode) return true;
             return !options.extensions.empty() && std::find(options.extensions.begin(), options.extensions.end(), std::filesystem::path(path).extension().string()) == options.extensions.end();
         }), files.end());
         const std::set<std::string> live(files.begin(), files.end());
         for (auto it = entries.begin(); it != entries.end();) { if (!live.count(it->first)) it = entries.erase(it); else ++it; }
         std::vector<Match> results;
-        for (size_t start = 0; start < files.size(); start += options.threads) {
-            using Result = std::pair<std::string, Entry>;
-            std::vector<std::future<Result>> jobs;
-            for (size_t i = start; i < std::min(files.size(), start + options.threads); ++i) {
-                const auto& file = files[i]; const auto hash = FileCache::fingerprint(file);
-                auto cached = entries.find(file);
-                if (cached != entries.end() && cached->second.hash == hash) { ++cacheHits; continue; }
-                ++scannedFiles; scannedBytes += std::filesystem::file_size(file);
-                jobs.push_back(std::async(std::launch::async, [&, file, hash] {
-                    auto matches = searchFile(file, ac);
-                    std::ifstream input(file, std::ios::binary);
-                    if (!input) {
-                        std::error_code error;
-                        if (!std::filesystem::exists(file, error) && !error) throw RetryScan("File disappeared during scan: " + file);
-                        throw std::runtime_error("Cannot read: " + file);
-                    }
-                    std::string text((std::istreambuf_iterator<char>(input)), {});
-                    if (input.bad()) throw std::runtime_error("Read failed: " + file);
-                    if (FileCache::fingerprint(file) != hash) throw RetryScan("File changed during scan: " + file);
-                    for (const auto& match : matches) {
-                        if (match.byteOffset > text.size() || match.keyword.size() > text.size() - match.byteOffset)
-                            throw RetryScan("File shrank during scan: " + file);
-                    }
-                    if (options.wholeWord) {
-                        auto wordChar = [](unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; };
-                        matches.erase(std::remove_if(matches.begin(), matches.end(), [&](const Match& m) {
-                            const size_t end = m.byteOffset + m.keyword.size();
-                            return (m.byteOffset && wordChar(text[m.byteOffset - 1])) || (end < text.size() && wordChar(text[end]));
-                        }), matches.end());
-                    }
-                    std::vector<size_t> lines{0};
-                    for (size_t pos = 0; pos < text.size(); ++pos) if (text[pos] == '\n') lines.push_back(pos + 1);
-                    for (auto& match : matches) {
-                        auto line = std::upper_bound(lines.begin(), lines.end(), match.byteOffset) - lines.begin() - 1;
-                        match.line = line + 1; match.column = match.byteOffset - lines[line] + 1;
-                        match.text = text.substr(match.byteOffset, match.keyword.size());
-                    }
-                    annotateRanges(matches, text);
-                    if (FileCache::fingerprint(file) != hash) throw RetryScan("File changed during scan: " + file);
-                    return Result{file, Entry{hash, std::move(matches)}};
-                }));
+        // One bounded pool of workers pulls files in order. Each worker reads a file once and
+        // derives the fingerprint, matches and coordinates from that single buffer.
+        struct Slot { bool hit = false, scanned = false; size_t bytes = 0; Entry entry; };
+        std::vector<Slot> slots(files.size());
+        std::atomic<size_t> next{0};
+        std::atomic<bool> failed{false};
+        std::exception_ptr failure; std::mutex failureMutex;
+        auto work = [&] {
+            std::string buffer; tok::Normalized normalized;
+            for (size_t i; !failed && (i = next.fetch_add(1)) < files.size();) {
+                try {
+                    const auto& file = files[i];
+                    readSnapshot(file, buffer);
+                    const uint64_t hash = fingerprintBytes(buffer.data(), buffer.size());
+                    auto cached = entries.find(file);
+                    if (cached != entries.end() && cached->second.hash == hash) { slots[i].hit = true; continue; }
+                    slots[i].scanned = true; slots[i].bytes = buffer.size();
+                    slots[i].entry = Entry{hash, matchBuffer(file, buffer, ac, kind, options, normalized)};
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(failureMutex);
+                    if (!failure) failure = std::current_exception();
+                    failed = true;
+                }
             }
-            for (auto& job : jobs) { auto result = job.get(); entries[result.first] = std::move(result.second); }
+        };
+        const size_t workers = std::max<size_t>(1, std::min(options.threads, files.size()));
+        std::vector<std::thread> pool;
+        try { for (size_t t = 1; t < workers; ++t) pool.emplace_back(work); }
+        catch (...) { failed = true; for (auto& thread : pool) thread.join(); throw; }
+        work();
+        for (auto& thread : pool) thread.join();
+        if (failure) std::rethrow_exception(failure);
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (slots[i].hit) { ++cacheHits; continue; }
+            ++scannedFiles; scannedBytes += slots[i].bytes;
+            entries[files[i]] = std::move(slots[i].entry);
         }
         for (const auto& entry : entries) results.insert(results.end(), entry.second.matches.begin(), entry.second.matches.end());
         std::sort(results.begin(), results.end(), [](const Match& a, const Match& b) {
@@ -163,7 +242,7 @@ public:
         while (retainedBytes > options.indexBytes && !entries.empty()) {
             retainedBytes -= entryBytes(*entries.begin()); entries.erase(entries.begin()); ++evictedFiles;
         }
-        if (changedQuery || scannedFiles || previousEntries != entries.size()) saveSnapshot(options.cache);
+        if (changedQuery || scannedFiles || previousEntries != entries.size()) saveSnapshot(options.cache, {options.keywords, options.config});
         return results;
     } catch (const std::filesystem::filesystem_error& error) {
         if (error.code() == std::errc::no_such_file_or_directory) throw RetryScan(error.what());

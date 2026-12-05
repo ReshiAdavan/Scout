@@ -8,35 +8,83 @@
 #include <chrono>
 #include <thread>
 #include <unistd.h>
+#include "helpers/configReload.h"
+#include "helpers/pretty.h"
+#include "helpers/browse.h"
 volatile std::sig_atomic_t running = 1;
 void signalHandler(int) { running = 0; }
 int main(int argc, char** argv) {
     try {
         auto options = parseOptions(argc, argv);
         if (options.help) {
-            std::cout << "Usage: mfind [root] [--keywords FILE] [--watch] [--threads N]\n"
-                         "  --cache FILE --index-mb N\n"
-                         "  --stats --require-all ID (repeat) | --require-any ID (repeat)\n"
-                         "  --config FILE --profile NAME\n"
-                         "  --match-mode all|longest-per-start|leftmost-longest\n"
-                         "  --ignore-case --whole-word\n"
-                         "  --extension EXT (repeatable) --poll-ms N --color auto|always|never\n"
-                         "--format text|editor|json|jsonl|csv|lsp\n"
-                         "Exit codes: 0 matches, 1 no matches, 2 error; watch exits 0 on interrupt.\n";
+            std::cout <<
+                "Scout: fast multi-keyword literal search\n"
+                "\n"
+                "Usage: mfind [ROOT] [options]\n"
+                "\n"
+                "Keywords\n"
+                "  --keywords FILE          one literal per line (default keywords.txt)\n"
+                "  --config FILE --profile NAME   use a named search profile\n"
+                "\n"
+                "Matching\n"
+                "  --ignore-case            fold case (ASCII A-Z, or Unicode with --tokenizer unicode)\n"
+                "  --whole-word             require word boundaries (per tokenizer)\n"
+                "  --match-mode MODE        all | longest-per-start | leftmost-longest\n"
+                "  --extension EXT          only search EXT files (repeatable)\n"
+                "  --require-all ID | --require-any ID   keep files containing all/any IDs (repeatable)\n"
+                "\n"
+                "Output\n"
+                "  --format FORMAT          pretty | text | editor | json | jsonl | csv | lsp\n"
+                "                           (default: pretty on a terminal, text otherwise)\n"
+                "  -C, --context N          N lines around each match (pretty); -A N after, -B N before\n"
+                "  -c, --count              matches per file\n"
+                "  -l, --files-with-matches only print matching file paths\n"
+                "  --color auto|always|never\n"
+                "  --stats                  JSON statistics on stderr\n"
+                "\n"
+                "Tokenizers\n"
+                "  --tokenizer NAME         bytes (default) | unicode | ident\n"
+                "                           unicode: Unicode case folding and word boundaries\n"
+                "                           ident: getUserName also finds get_user_name, GET-USER-NAME\n"
+                "  --subword                with ident: match whole camelCase/snake/kebab parts\n"
+                "\n"
+                "Interactive\n"
+                "  --browse                 full-screen browser with live updates (j/k, n/N, /, Enter, q)\n"
+                "\n"
+                "Watching and caching\n"
+                "  --watch [--poll-ms N]    re-search on changes and print added/removed matches\n"
+                "  --cache FILE             reuse results across runs (Scout snapshot files only)\n"
+                "  --index-mb N             retained-result budget (default 64)\n"
+                "  --threads N              scanning threads (default 4)\n"
+                "\n"
+                "Examples\n"
+                "  mfind src --keywords todo.txt -C 2\n"
+                "  mfind . --ignore-case --whole-word --extension cpp --count\n"
+                "  mfind --config scout.conf --profile migration --format json\n"
+                "  mfind src --watch --format jsonl\n"
+                "  mfind src --tokenizer ident --keywords old-apis.txt --browse\n"
+                "\n"
+                "Exit codes: 0 matches, 1 no matches, 2 error; watch exits 0 on interrupt.\n";
             return 0;
         }
-        if (options.version) { std::cout << "Scout 0.2\n"; return 0; }
+        if (options.version) { std::cout << "Scout 0.3\n"; return 0; }
         std::signal(SIGINT, signalHandler); std::signal(SIGTERM, signalHandler);
+        if (options.browse) { browse::stopFlag = &running; return browse::runBrowse(argc, argv, loadConfig(argc, argv, false)); }
         SearchSession session;
         std::vector<Match> previous;
+        // Strict on the first load: a bad configuration at startup is an error in every mode.
+        Config active = loadConfig(argc, argv, false);
+        options = active.options;
+        std::string configError;
+        bool firstRound = true;
         while (running) {
             const auto started = std::chrono::steady_clock::now();
-            options = parseOptions(argc, argv);
-            std::vector<std::string> words;
-            if (options.rules.empty()) words = loadKeywords(options.keywords);
-            else { std::set<std::string> seen; for (const auto& rule : options.rules) if (seen.insert(rule.pattern).second) words.push_back(rule.pattern); }
             std::vector<Match> matches;
-            try { matches = selectMatches(session.scan(options, words), options.matchMode, words); }
+            try {
+                matches = reloadAndRun(argc, argv, session, active, configError, firstRound,
+                                       [](const std::string& message) { std::cerr << "mfind: " << message << '\n'; });
+                firstRound = false;
+            }
             catch (const RetryScan& error) {
                 if (!options.watch) throw;
                 std::cerr << "mfind: retrying changed filesystem snapshot: " << error.what() << '\n';
@@ -44,15 +92,15 @@ int main(int argc, char** argv) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(std::min<size_t>(50, options.pollMs - waited)));
                 continue;
             }
-            if (!options.rules.empty()) {
-                std::vector<Match> labeled;
-                for (const auto& match : matches) for (const auto& rule : options.rules) if (rule.pattern == match.keyword) {
-                    auto copy = match; copy.id = rule.id; copy.tag = rule.tag; labeled.push_back(std::move(copy));
-                }
-                matches = std::move(labeled);
-            }
-            matches = queryFiles(matches, options, words);
+            options = active.options;
+            const auto& words = active.words;
             if (options.watch) { printChanges(previous, matches, options); previous = matches; }
+            else if (options.countOnly || options.filesOnly) pretty::printSummaryLines(matches, options);
+            else if (options.format == "pretty") {
+                pretty::printPretty(matches, options, words);
+                pretty::printFooter(matches, options, words, session.scannedFiles + session.cacheHits,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+            }
             else printResults(matches, options);
             if (options.stats) printStatistics(matches, options, words, session,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());

@@ -36,13 +36,17 @@ inline size_t charBoundary(const std::string& text, size_t pos) {
 
 // Renders one source line, highlighting spans and trimming to `budget` bytes around the first span.
 inline std::string renderLine(std::string line, std::vector<Span> spans, bool color, size_t budget) {
-    for (auto& c : line) if (c == '\t') c = ' ';
+    // Control bytes could drive the terminal; show them as '?' (one byte, so span offsets hold).
+    for (auto& c : line) if (c == '\t') c = ' '; else if (static_cast<unsigned char>(c) < 32 || c == 127) c = '?';
     size_t from = 0, to = line.size();
     bool cutLeft = false, cutRight = false;
     if (budget && line.size() > budget) {
+        // Reserve one column for each ellipsis so the rendered line never exceeds the budget.
+        const size_t room = budget > 2 ? budget - 2 : 1;
         const size_t anchor = spans.empty() ? 0 : spans.front().start;
-        from = charBoundary(line, anchor > budget / 4 ? anchor - budget / 4 : 0);
-        to = charBoundary(line, std::min(line.size(), from + budget));
+        from = charBoundary(line, anchor > room / 4 ? anchor - room / 4 : 0);
+        to = charBoundary(line, std::min(line.size(), from + room));
+        if (to <= from) to = std::min(line.size(), from + 1);
         cutLeft = from > 0; cutRight = to < line.size();
     }
     std::string out = cutLeft ? "…" : "";
@@ -121,7 +125,7 @@ inline void printFile(const std::string& file, const std::vector<const Match*>& 
             out << "  " << (color ? kDim : "") << prefix << (color ? kReset : "");
         }
         const size_t used = 2 + prefix.size() + 1;
-        out << ' ' << renderLine(lineText(line), spans, color, width > used + 10 ? width - used : 0) << '\n';
+        out << ' ' << renderLine(lineText(line), spans, color, width ? (width > used + 1 ? width - used : 1) : 0) << '\n';
     }
 }
 

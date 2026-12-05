@@ -40,24 +40,24 @@ inline std::string configKey(const Config& config) {
     return key.str();
 }
 
-// Watch-style transactional reload. Returns true when a new configuration became active.
-// Errors keep `active` unchanged; `error` holds the current error state so each distinct
-// failure is reported once by `report`.
+enum class Reload { Failed, Unchanged, Changed };
+
+// Watch-style transactional reload of arguments, profile and keywords. A changed candidate
+// replaces `active` only when it loads completely and reads identically after a short settle.
+// Load failures keep `active` and are reported once per distinct error via `report`.
 template <class Report>
-inline bool reloadConfig(int argc, char** argv, Config& active, std::string& error, Report&& report) {
+inline Reload reloadConfig(int argc, char** argv, Config& active, std::string& error, Report&& report) {
     try {
         Config candidate = loadConfig(argc, argv, true);
-        bool changed = false;
-        if (configKey(candidate) != configKey(active)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            Config confirm = loadConfig(argc, argv, true);
-            if (configKey(confirm) == configKey(candidate)) { active = std::move(confirm); changed = true; }
-        }
-        if (!error.empty()) { report("configuration recovered"); error.clear(); }
-        return changed;
+        if (configKey(candidate) == configKey(active)) return Reload::Unchanged;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Config confirm = loadConfig(argc, argv, true);
+        if (configKey(confirm) != configKey(candidate)) return Reload::Unchanged;  // still being written
+        active = std::move(confirm);
+        return Reload::Changed;
     } catch (const std::exception& failure) {
         if (error != failure.what()) { report(std::string("keeping last valid configuration: ") + failure.what()); error = failure.what(); }
-        return false;
+        return Reload::Failed;
     }
 }
 
@@ -73,4 +73,33 @@ inline std::vector<Match> runRound(SearchSession& session, const Config& config)
         matches = std::move(labeled);
     }
     return queryFiles(matches, options, config.words);
+}
+
+// A reload is committed only after a full round succeeds with it. If the new configuration
+// fails in a way loading cannot detect (missing root, unknown query ID, unusable cache path,
+// oversized keyword set), the previous configuration is restored and used for this round.
+// Filesystem races (RetryScan) propagate so the caller can retry.
+template <class Report>
+inline std::vector<Match> reloadAndRun(int argc, char** argv, SearchSession& session, Config& active,
+                                       std::string& error, bool firstRound, Report&& report) {
+    if (firstRound) return runRound(session, active);
+    Config previous = active;
+    const Reload reload = reloadConfig(argc, argv, active, error, report);
+    if (reload != Reload::Changed) {
+        auto matches = runRound(session, active);
+        if (reload == Reload::Unchanged && !error.empty()) { report("configuration recovered"); error.clear(); }
+        return matches;
+    }
+    try {
+        auto matches = runRound(session, active);
+        if (!error.empty()) { report("configuration recovered"); error.clear(); }
+        return matches;
+    } catch (const RetryScan&) {
+        active = std::move(previous);  // try the change again next round
+        throw;
+    } catch (const std::exception& failure) {
+        active = std::move(previous);
+        if (error != failure.what()) { report(std::string("keeping last valid configuration: ") + failure.what()); error = failure.what(); }
+        return runRound(session, active);
+    }
 }

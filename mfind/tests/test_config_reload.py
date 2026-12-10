@@ -60,6 +60,20 @@ with tempfile.TemporaryDirectory() as directory:
         wait_for(lambda: len(events()) == 3, 'profile swap', proc)
     watch(root, ['--config', 'scout.conf', '--profile', 'p'], profile)
 
+    # Changes that only fail when a round runs (missing root, unknown query ID) are rolled back.
+    conf.write_text(good)
+    def round_failures(proc, events, errors):
+        wait_for(lambda: len(events()) == 1, 'initial event', proc)
+        conf.write_text(good.replace('root "data"', 'root "nope"')); time.sleep(.5)
+        assert proc.poll() is None and len(events()) == 1, errors()
+        assert errors().count('No such directory') == 1, errors()
+        conf.write_text(good.replace('keyword "k1" "t" "foo"', 'keyword "k2" "t" "bar"')); time.sleep(.5)
+        assert proc.poll() is None and len(events()) == 1 and 'Unknown query keyword ID: k1' in errors(), errors()
+        conf.write_text(good.replace('"foo"', '"baz"'))
+        wait_for(lambda: len(events()) == 3, 'valid change after failures', proc)
+        assert 'configuration recovered' in errors()
+    watch(root, ['--config', 'scout.conf', '--profile', 'p', '--require-all', 'k1'], round_failures)
+
     # Startup stays strict, and one-shot errors are unchanged.
     kw.unlink()
     r = subprocess.run([binary, 'data', '--watch'], cwd=root, capture_output=True, text=True, timeout=5)

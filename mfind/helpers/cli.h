@@ -16,7 +16,8 @@ struct Options {
     bool watch = false, help = false, version = false, ignoreCase = false, wholeWord = false, stats = false;
     size_t threads = 4, pollMs = 1000;
     std::vector<std::string> extensions, requireAll, requireAny;
-    std::string config, profile, cache;
+    std::string config, profile, cache, tokenizer = "bytes";
+    bool subword = false;
     size_t indexBytes = 64 * 1024 * 1024;
     std::vector<KeywordRule> rules;
     std::set<std::string> explicitOptions;
@@ -45,6 +46,8 @@ inline Options parseOptions(int argc, char** argv) {
         else if (!positional && (arg == "-c" || arg == "--count")) options.countOnly = true;
         else if (!positional && (arg == "-l" || arg == "--files-with-matches")) options.filesOnly = true;
         else if (!positional && (arg == "-h")) options.help = true;
+        else if (!positional && arg == "--tokenizer") options.tokenizer = value();
+        else if (!positional && arg == "--subword") options.subword = true;
         else if (!positional && arg == "--watch") options.watch = true;
         else if (!positional && arg == "--ignore-case") options.ignoreCase = true;
         else if (!positional && arg == "--whole-word") options.wholeWord = true;
@@ -74,6 +77,8 @@ inline Options parseOptions(int argc, char** argv) {
     if (options.countOnly && options.filesOnly) throw std::runtime_error("Choose --count or --files-with-matches");
     if ((options.countOnly || options.filesOnly) && options.watch) throw std::runtime_error("--count and --files-with-matches do not support --watch");
     if (options.explicitOptions.count("--context") && options.format != "pretty") throw std::runtime_error("Line context (-A/-B/-C) requires --format pretty");
+    if (options.tokenizer != "bytes" && options.tokenizer != "unicode" && options.tokenizer != "ident") throw std::runtime_error("Unknown tokenizer: " + options.tokenizer + " (expected bytes, unicode or ident)");
+    if (options.subword && options.tokenizer != "ident") throw std::runtime_error("--subword requires --tokenizer ident");
     if (options.color != "auto" && options.color != "always" && options.color != "never") throw std::runtime_error("Color must be auto, always, or never");
     if (options.format != "text" && options.format != "pretty" && options.format != "editor" && options.format != "json" && options.format != "jsonl" && options.format != "csv" && options.format != "lsp") throw std::runtime_error("Unknown output format: " + options.format);
     if (options.watch && (options.format == "json" || options.format == "csv" || options.format == "lsp" || options.format == "pretty")) throw std::runtime_error("Use text, editor, or jsonl for watch output");
@@ -102,14 +107,16 @@ inline void applyProfile(Options& options) {
                 KeywordRule rule{value(), value(), value()};
                 if (rule.id.empty() || rule.pattern.empty() || !ids.insert(rule.id).second) throw std::runtime_error("Empty/duplicate keyword identity or empty pattern");
                 if (selected && !options.explicitOptions.count("--keywords")) options.rules.push_back(rule);
-            } else if (key == "root" || key == "extension" || key == "match-mode" || key == "ignore-case" || key == "whole-word") {
+            } else if (key == "root" || key == "extension" || key == "match-mode" || key == "ignore-case" || key == "whole-word" || key == "tokenizer" || key == "subword") {
                 const auto setting = value();
-                if ((key == "ignore-case" || key == "whole-word") && setting != "true" && setting != "false") throw std::runtime_error("Profile boolean must be true or false");
+                if ((key == "ignore-case" || key == "whole-word" || key == "subword") && setting != "true" && setting != "false") throw std::runtime_error("Profile boolean must be true or false");
                 if (selected && !options.explicitOptions.count(key == "root" ? "root" : "--" + key)) {
                     if (key == "root") options.root = (std::filesystem::absolute(options.config).parent_path() / setting).lexically_normal().string();
                     else if (key == "extension") options.extensions.push_back(setting.empty() || setting[0] == '.' ? setting : '.' + setting);
                     else if (key == "match-mode") options.matchMode = setting;
                     else if (key == "ignore-case") options.ignoreCase = setting == "true";
+                    else if (key == "tokenizer") options.tokenizer = setting;
+                    else if (key == "subword") options.subword = setting == "true";
                     else options.wholeWord = setting == "true";
                 }
             } else throw std::runtime_error("Unknown profile setting: " + key);

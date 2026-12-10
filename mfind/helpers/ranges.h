@@ -6,7 +6,7 @@ inline void annotateRanges(std::vector<Match>& matches, const std::string& text)
     std::vector<std::tuple<size_t, size_t, bool>> endpoints;
     for (size_t i = 0; i < matches.size(); ++i) {
         endpoints.emplace_back(matches[i].byteOffset, i, false);
-        endpoints.emplace_back(matches[i].byteOffset + matches[i].keyword.size(), i, true);
+        endpoints.emplace_back(matches[i].byteOffset + matchLength(matches[i]), i, true);
     }
     std::sort(endpoints.begin(), endpoints.end());
     size_t pos = 0, line = 0, character = 0; bool valid = true;

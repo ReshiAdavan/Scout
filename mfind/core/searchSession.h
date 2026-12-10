@@ -17,6 +17,7 @@
 #include <mutex>
 #include <thread>
 #include "../helpers/fileSnapshot.h"
+#include "../helpers/tokenizers.h"
 #include <cerrno>
 #include <sstream>
 
@@ -60,7 +61,8 @@ class SearchSession {
                 if (!(input >> m.byteOffset >> m.line >> m.column >> std::quoted(m.keyword) >> std::quoted(m.context) >> std::quoted(m.text) >> m.startLine >> m.startCharacter >> m.endLine >> m.endCharacter >> m.validUtf8)) return;
                 if (std::find(keywords.begin(), keywords.end(), m.keyword) == keywords.end()) return;
                 if (m.endLine < m.startLine || (m.endLine == m.startLine && m.endCharacter < m.startCharacter)) return;
-                if (!m.line || !m.column || m.keyword.empty() || m.keyword.size() > 1048576 || m.context.size() > 1048576 || m.text.size() != m.keyword.size() || m.byteOffset > std::numeric_limits<size_t>::max() - m.keyword.size()) return;
+                if (!m.line || !m.column || m.keyword.empty() || m.keyword.size() > 1048576 || m.context.size() > 1048576 || m.text.empty() || m.text.size() > 1048576 || m.byteOffset > std::numeric_limits<size_t>::max() - m.text.size()) return;
+                if (m.text.size() != m.keyword.size()) m.length = m.text.size();
                 total += sizeof(Match) + m.file.capacity() + m.keyword.capacity() + m.context.capacity() + m.text.capacity();
                 if (total > budget) return;
                 entry.matches.push_back(std::move(m));
@@ -103,41 +105,58 @@ class SearchSession {
     std::unique_ptr<AhoCorasick> matcher;
     std::vector<std::string> matcherWords;
     bool matcherIgnoreCase = false;
-    // The compiled automaton is reused across watch rounds until the keywords or case option change.
-    const AhoCorasick& matcherFor(const std::vector<std::string>& words, bool caseInsensitive) {
-        if (!matcher || matcherWords != words || matcherIgnoreCase != caseInsensitive) {
-            auto fresh = std::make_unique<AhoCorasick>(caseInsensitive);
-            for (const auto& word : words) fresh->addKeyword(word);
+    tok::Kind matcherKind = tok::Kind::Bytes;
+    // True when the matcher runs on a normalized copy of each file rather than the raw bytes.
+    static bool normalizes(tok::Kind kind, bool ignoreCase) {
+        return kind == tok::Kind::Ident || (kind == tok::Kind::Unicode && ignoreCase);
+    }
+    // The compiled automaton is reused across watch rounds until the keywords, case option or tokenizer change.
+    // Pattern ids always index `words`; normalized patterns are added in the same order.
+    const AhoCorasick& matcherFor(const std::vector<std::string>& words, bool caseInsensitive, tok::Kind kind) {
+        if (!matcher || matcherWords != words || matcherIgnoreCase != caseInsensitive || matcherKind != kind) {
+            const bool normalized = normalizes(kind, caseInsensitive);
+            auto fresh = std::make_unique<AhoCorasick>(kind == tok::Kind::Bytes && caseInsensitive);
+            for (const auto& word : words) fresh->addKeyword(normalized ? tok::normalizeKeyword(kind, word) : word);
             fresh->build();
-            matcher = std::move(fresh); matcherWords = words; matcherIgnoreCase = caseInsensitive; ++matcherBuilds;
+            matcher = std::move(fresh); matcherWords = words; matcherIgnoreCase = caseInsensitive; matcherKind = kind; ++matcherBuilds;
         }
         return *matcher;
     }
-    static std::vector<Match> matchBuffer(const std::string& file, const std::string& text, const AhoCorasick& ac, bool wholeWord) {
-        const auto& patterns = ac.getKeywords();
-        std::vector<std::pair<size_t, uint32_t>> hits;
-        if (!patterns.empty()) ac.scan(text.data(), text.size(), [&](size_t start, uint32_t id) {
-            if (wholeWord) {
-                auto wordChar = [](unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; };
-                const size_t end = start + patterns[id].size();
-                if ((start && wordChar(text[start - 1])) || (end < text.size() && wordChar(text[end]))) return;
+    std::vector<Match> matchBuffer(const std::string& file, const std::string& text, const AhoCorasick& ac, tok::Kind kind,
+                                   const Options& options, tok::Normalized& normalized) const {
+        const auto& patterns = ac.getKeywords();  // as scanned (normalized when the tokenizer normalizes)
+        struct Hit { size_t start, end; uint32_t id; };
+        std::vector<Hit> hits;
+        if (!patterns.empty()) {
+            if (normalizes(kind, options.ignoreCase)) {
+                tok::normalize(kind, text, normalized);
+                ac.scan(normalized.text.data(), normalized.text.size(), [&](size_t start, uint32_t id) {
+                    const size_t s = normalized.from[start], e = normalized.to[start + patterns[id].size() - 1];
+                    if (tok::acceptSpan(kind, text, s, e, options.wholeWord, options.subword)) hits.push_back({s, e, id});
+                });
+            } else {
+                ac.scan(text.data(), text.size(), [&](size_t start, uint32_t id) {
+                    const size_t end = start + patterns[id].size();
+                    if (tok::acceptSpan(kind, text, start, end, options.wholeWord, options.subword)) hits.push_back({start, end, id});
+                });
             }
-            hits.emplace_back(start, id);
-        });
-        std::sort(hits.begin(), hits.end());
+        }
+        std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.start != b.start ? a.start < b.start : a.id < b.id; });
         std::vector<Match> matches; matches.reserve(hits.size());
         size_t line = 1, lineStart = 0, cursor = 0;
         for (const auto& hit : hits) {
             // Advance the line counter to the match start; hits are sorted, so this is one pass.
-            while (cursor < hit.first) {
-                const void* nl = std::memchr(text.data() + cursor, '\n', hit.first - cursor);
-                if (!nl) { cursor = hit.first; break; }
+            while (cursor < hit.start) {
+                const void* nl = std::memchr(text.data() + cursor, '\n', hit.start - cursor);
+                if (!nl) { cursor = hit.start; break; }
                 cursor = static_cast<const char*>(nl) - text.data() + 1; ++line; lineStart = cursor;
             }
-            const auto& word = patterns[hit.second];
-            Match m{file, hit.first, word, extractContext(text, hit.first, word.size(), 30)};
-            m.line = line; m.column = hit.first - lineStart + 1;
-            m.text = text.substr(hit.first, word.size());
+            const auto& word = matcherWords[hit.id];
+            const size_t length = hit.end - hit.start;
+            Match m{file, hit.start, word, extractContext(text, hit.start, length, 30)};
+            m.line = line; m.column = hit.start - lineStart + 1;
+            m.text = text.substr(hit.start, length);
+            if (length != word.size()) m.length = length;
             matches.push_back(std::move(m));
         }
         annotateRanges(matches, text);
@@ -150,16 +169,17 @@ public:
         scannedFiles = cacheHits = scannedBytes = 0;
         cachesafety::validateDestination(options.cache, {options.keywords, options.config});
         std::ostringstream identity;
-        identity << std::quoted(std::filesystem::absolute(options.root).lexically_normal().string()) << ' ' << options.ignoreCase << options.wholeWord;
+        identity << std::quoted(std::filesystem::absolute(options.root).lexically_normal().string()) << ' ' << options.ignoreCase << options.wholeWord << ' ' << options.tokenizer << options.subword;
         for (const auto& word : words) identity << ' ' << std::quoted(word);
-        const bool changedQuery = signature != identity.str() || ignoreCase != options.ignoreCase || wholeWord != options.wholeWord;
+        const bool changedQuery = signature != identity.str();
         if (changedQuery) {
             entries.clear(); keywords = words; ignoreCase = options.ignoreCase; wholeWord = options.wholeWord;
             signature = identity.str(); loadSnapshot(options.cache, signature, options.indexBytes);
         }
         const size_t previousEntries = entries.size();
         evictedFiles = 0;
-        const AhoCorasick& ac = matcherFor(words, options.ignoreCase);
+        const tok::Kind kind = tok::parse(options.tokenizer);
+        const AhoCorasick& ac = matcherFor(words, options.ignoreCase, kind);
         IgnoreRules ignore; ignore.loadFromFile((std::filesystem::path(options.root) / ".scoutignore").string());
         auto files = collectFiles(options.root, ignore);
         // Scout's own files are never search input, however they are spelled (symlink, hard link, ../).
@@ -184,7 +204,7 @@ public:
         std::atomic<bool> failed{false};
         std::exception_ptr failure; std::mutex failureMutex;
         auto work = [&] {
-            std::string buffer;
+            std::string buffer; tok::Normalized normalized;
             for (size_t i; !failed && (i = next.fetch_add(1)) < files.size();) {
                 try {
                     const auto& file = files[i];
@@ -193,7 +213,7 @@ public:
                     auto cached = entries.find(file);
                     if (cached != entries.end() && cached->second.hash == hash) { slots[i].hit = true; continue; }
                     slots[i].scanned = true; slots[i].bytes = buffer.size();
-                    slots[i].entry = Entry{hash, matchBuffer(file, buffer, ac, options.wholeWord)};
+                    slots[i].entry = Entry{hash, matchBuffer(file, buffer, ac, kind, options, normalized)};
                 } catch (...) {
                     std::lock_guard<std::mutex> lock(failureMutex);
                     if (!failure) failure = std::current_exception();

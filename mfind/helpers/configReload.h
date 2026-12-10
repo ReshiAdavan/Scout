@@ -28,7 +28,7 @@ inline Config loadConfig(int argc, char** argv, bool reload) {
 inline std::string configKey(const Config& config) {
     const auto& o = config.options;
     std::ostringstream key;
-    key << std::quoted(o.root) << ' ' << std::quoted(o.matchMode) << ' ' << o.ignoreCase << o.wholeWord;
+    key << std::quoted(o.root) << ' ' << std::quoted(o.matchMode) << ' ' << o.ignoreCase << o.wholeWord << ' ' << o.tokenizer << o.subword;
     for (const auto& e : o.extensions) key << " e" << std::quoted(e);
     for (const auto& r : o.rules) key << " r" << std::quoted(r.id) << std::quoted(r.tag) << std::quoted(r.pattern);
     for (const auto& w : config.words) key << " w" << std::quoted(w);

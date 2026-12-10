@@ -100,3 +100,19 @@ TEST(Search_DisappearingFileIsRetryable) {
     try { searchFile(name, ac); } catch (const RetryScan&) { searchRetry = true; }
     EXPECT_TRUE(fingerprintRetry); EXPECT_TRUE(searchRetry);
 }
+
+#include "../core/searchSession.h"
+// Unchanged watch rounds reuse the compiled matcher; a keyword change rebuilds it.
+TEST(Session_ReusesMatcherAcrossRounds) {
+    char name[] = "/tmp/scout-session-XXXXXX"; EXPECT_TRUE(mkdtemp(name));
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{name};
+    { std::ofstream f(std::filesystem::path(name) / "a.txt"); f << "foo bar foo"; }
+    Options options; options.root = name; options.keywords = "";
+    SearchSession session;
+    EXPECT_EQ(session.scan(options, {"foo"}).size(), size_t(2));
+    EXPECT_EQ(session.scan(options, {"foo"}).size(), size_t(2));
+    EXPECT_EQ(session.matcherBuilds, size_t(1));
+    EXPECT_EQ(session.cacheHits, size_t(1));
+    EXPECT_EQ(session.scan(options, {"bar"}).size(), size_t(1));
+    EXPECT_EQ(session.matcherBuilds, size_t(2));
+}

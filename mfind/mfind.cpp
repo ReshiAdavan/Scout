@@ -8,6 +8,7 @@
 #include <chrono>
 #include <thread>
 #include <unistd.h>
+#include "helpers/configReload.h"
 volatile std::sig_atomic_t running = 1;
 void signalHandler(int) { running = 0; }
 int main(int argc, char** argv) {
@@ -29,12 +30,34 @@ int main(int argc, char** argv) {
         std::signal(SIGINT, signalHandler); std::signal(SIGTERM, signalHandler);
         SearchSession session;
         std::vector<Match> previous;
+        // Strict on the first load: a bad configuration at startup is an error in every mode.
+        Config active = loadConfig(argc, argv, false);
+        options = active.options;
+        std::string configError;
+        bool firstRound = true;
         while (running) {
             const auto started = std::chrono::steady_clock::now();
-            options = parseOptions(argc, argv);
-            std::vector<std::string> words;
-            if (options.rules.empty()) words = loadKeywords(options.keywords);
-            else { std::set<std::string> seen; for (const auto& rule : options.rules) if (seen.insert(rule.pattern).second) words.push_back(rule.pattern); }
+            if (!firstRound) {
+                // Watch reloads are transactional: a candidate replaces the active configuration only
+                // when it is complete, valid and unchanged across a short settle read.
+                try {
+                    Config candidate = loadConfig(argc, argv, true);
+                    if (configKey(candidate) != configKey(active)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        Config confirm = loadConfig(argc, argv, true);
+                        if (configKey(confirm) == configKey(candidate)) active = std::move(confirm);
+                    }
+                    if (!configError.empty()) { std::cerr << "mfind: configuration recovered\n"; configError.clear(); }
+                } catch (const std::exception& error) {
+                    if (configError != error.what()) {
+                        std::cerr << "mfind: keeping last valid configuration: " << error.what() << '\n';
+                        configError = error.what();
+                    }
+                }
+            }
+            firstRound = false;
+            options = active.options;
+            const auto& words = active.words;
             std::vector<Match> matches;
             try { matches = selectMatches(session.scan(options, words), options.matchMode, words); }
             catch (const RetryScan& error) {

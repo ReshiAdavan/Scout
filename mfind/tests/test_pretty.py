@@ -38,7 +38,11 @@ with tempfile.TemporaryDirectory() as directory:
     (root / 'src' / 'c.txt').write_text('x' * 300 + ' foo ' + 'y' * 300 + '\n')
     env = {'COLUMNS': '60', 'PATH': '/usr/bin:/bin'}
     wide = [l for l in run('--format', 'pretty', '--color', 'never', env=env).splitlines() if 'foo' in l and 'c.txt' not in l and l.startswith('  1:')]
-    assert wide and all(len(l) <= 64 for l in wide) and '…' in wide[0], wide
+    assert wide and all(len(l) <= 60 for l in wide) and '…' in wide[0], wide
+    # Control bytes never reach the terminal raw.
+    (root / 'src' / 'c.txt').write_text('foo \x1b]0;pwned\x07 \x1b[2J\n')
+    raw = run('--format', 'pretty', '--color', 'never')
+    assert '\x1b' not in raw and '\x07' not in raw and 'foo ?]0;pwned? ?[2J' in raw, raw
     # Pipes keep the one-record-per-line text format, with control characters escaped.
     (root / 'src' / 'c.txt').write_text('a\nfoo\nb\n')
     text = run()

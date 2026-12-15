@@ -223,7 +223,8 @@ public:
         };
         const size_t workers = std::max<size_t>(1, std::min(options.threads, files.size()));
         std::vector<std::thread> pool;
-        for (size_t t = 1; t < workers; ++t) pool.emplace_back(work);
+        try { for (size_t t = 1; t < workers; ++t) pool.emplace_back(work); }
+        catch (...) { failed = true; for (auto& thread : pool) thread.join(); throw; }
         work();
         for (auto& thread : pool) thread.join();
         if (failure) std::rethrow_exception(failure);

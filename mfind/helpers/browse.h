@@ -173,7 +173,7 @@ inline std::vector<std::string> render(State& state, const Options& options, con
             const std::string number = std::to_string(line);
             const bool here = line == current.line;
             std::string prefix = std::string(here ? ">" : " ") + std::string(numberWidth - number.size(), ' ') + number + " ";
-            const size_t budget = rightWidth > prefix.size() + 1 ? rightWidth - prefix.size() : 0;
+            const size_t budget = rightWidth > prefix.size() + 1 ? rightWidth - prefix.size() : 1;
             std::string body = pretty::renderLine(lines[line - 1], spans, color, budget);
             std::string row = std::string(fresh ? green : (hit != byLine.end() ? "" : dim)) + prefix + reset + body;
             right.push_back(row);
@@ -298,13 +298,19 @@ inline void openEditor(const Match& m, Terminal& terminal) {
     const std::string location = vscode ? m.file + ":" + std::to_string(m.line) + ":" + std::to_string(m.column) : m.file;
     const std::string lineArg = vscode ? "-g" : "+" + std::to_string(m.line);
     terminal.leave();
+    // Like system(): the editor owns Ctrl-C while it runs; it must not quit the browser.
+    struct sigaction ignore{}, oldInt{}, oldQuit{};
+    ignore.sa_handler = SIG_IGN; sigemptyset(&ignore.sa_mask);
+    sigaction(SIGINT, &ignore, &oldInt); sigaction(SIGQUIT, &ignore, &oldQuit);
     const pid_t pid = fork();
     if (pid == 0) {
+        std::signal(SIGINT, SIG_DFL); std::signal(SIGQUIT, SIG_DFL);
         const std::string script = command + " \"$@\"";
         execl("/bin/sh", "sh", "-c", script.c_str(), "sh", lineArg.c_str(), location.c_str(), static_cast<char*>(nullptr));
         _exit(127);
     }
     if (pid > 0) { int status = 0; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {} }
+    sigaction(SIGINT, &oldInt, nullptr); sigaction(SIGQUIT, &oldQuit, nullptr);
     terminal.enter();
 }
 
@@ -322,15 +328,19 @@ inline int runBrowse(int argc, char** argv, Config active) {
     while (!stopFlag || *stopFlag) {
         const auto now = Clock::now();
         if (forceScan || now - lastScan >= std::chrono::milliseconds(active.options.pollMs)) {
-            if (!initial) reloadConfig(argc, argv, active, configError, [&](const std::string& message) { state.status = message; });
             const auto started = Clock::now();
             try {
-                auto matches = runRound(session, active);
+                auto matches = reloadAndRun(argc, argv, session, active, configError, initial,
+                                            [&](const std::string& message) { state.status = message; });
                 state.searched = session.scannedFiles + session.cacheHits;
                 state.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
                 update(state, std::move(matches), initial);
                 initial = false;
             } catch (const RetryScan&) { state.status = "files changed during scan; retrying"; }
+            catch (const std::exception& error) {
+                if (initial) throw;  // startup stays strict
+                state.status = std::string("error: ") + error.what();  // e.g. root removed; keep last results
+            }
             lastScan = Clock::now(); forceScan = false;
         }
         size_t width = 0, height = 0; size(width, height);

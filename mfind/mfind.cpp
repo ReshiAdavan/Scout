@@ -79,13 +79,12 @@ int main(int argc, char** argv) {
         bool firstRound = true;
         while (running) {
             const auto started = std::chrono::steady_clock::now();
-            if (!firstRound)
-                reloadConfig(argc, argv, active, configError, [](const std::string& message) { std::cerr << "mfind: " << message << '\n'; });
-            firstRound = false;
-            options = active.options;
-            const auto& words = active.words;
             std::vector<Match> matches;
-            try { matches = runRound(session, active); }
+            try {
+                matches = reloadAndRun(argc, argv, session, active, configError, firstRound,
+                                       [](const std::string& message) { std::cerr << "mfind: " << message << '\n'; });
+                firstRound = false;
+            }
             catch (const RetryScan& error) {
                 if (!options.watch) throw;
                 std::cerr << "mfind: retrying changed filesystem snapshot: " << error.what() << '\n';
@@ -93,6 +92,8 @@ int main(int argc, char** argv) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(std::min<size_t>(50, options.pollMs - waited)));
                 continue;
             }
+            options = active.options;
+            const auto& words = active.words;
             if (options.watch) { printChanges(previous, matches, options); previous = matches; }
             else if (options.countOnly || options.filesOnly) pretty::printSummaryLines(matches, options);
             else if (options.format == "pretty") {

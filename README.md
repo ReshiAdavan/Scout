@@ -42,7 +42,11 @@ One-shot search is now the default; existing daemon users should add `--watch`. 
 
 ## Matching and coordinates
 
-- `--ignore-case` folds ASCII A–Z only; original bytes/offsets are preserved.
+- `--tokenizer bytes|unicode|ident` selects how text is normalized before matching ([ADR-002](docs/adrs/ADR-002-tokenizers.md), [details](docs/changes/SC-28.md)). Offsets, lines, columns and `text` always refer to the original bytes.
+  - `bytes` (default): the ASCII rules below.
+  - `unicode`: `--ignore-case` uses Unicode simple case folding (`café` matches `CAFÉ`, `σοφία` matches `ΣΟΦΊΑ`); `--whole-word` uses Unicode letters, marks, digits and connector punctuation.
+  - `ident`: one keyword matches every spelling of an identifier: `getUserName` finds `get_user_name`, `GetUserName`, `GET-USER-NAME`. `--whole-word` requires identifier edges and `--subword` requires camelCase/snake/kebab sub-word edges (`user` in `getUserName` but not `superuser`).
+- `--ignore-case` folds ASCII A–Z only with the default tokenizer; original bytes/offsets are preserved.
 - `--whole-word` treats ASCII letters, digits and underscore as word bytes.
 - `--match-mode all` keeps every match (default).
 - `--match-mode longest-per-start` keeps the longest match at each starting byte.
@@ -62,6 +66,7 @@ extension ".cpp"
 ignore-case false
 whole-word true
 match-mode "all"
+tokenizer "ident"
 keyword "legacy-client" "migration" "OldClient"
 keyword "old-call" "deprecated-api" "old_call"
 ```

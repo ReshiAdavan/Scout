@@ -9,7 +9,7 @@ inline std::vector<Match> selectMatches(std::vector<Match> matches, const std::s
     std::stable_sort(matches.begin(), matches.end(), [&](const Match& a, const Match& b) {
         if (a.file != b.file) return a.file < b.file;
         if (a.byteOffset != b.byteOffset) return a.byteOffset < b.byteOffset;
-        if (a.keyword.size() != b.keyword.size()) return a.keyword.size() > b.keyword.size();
+        if (matchLength(a) != matchLength(b)) return matchLength(a) > matchLength(b);
         return order.at(a.keyword) < order.at(b.keyword);
     });
     std::vector<Match> selected;
@@ -17,7 +17,7 @@ inline std::vector<Match> selectMatches(std::vector<Match> matches, const std::s
     for (const auto& match : matches) {
         if (first || match.file != file || (mode == "longest-per-start" ? match.byteOffset != lastStart : match.byteOffset >= end)) {
             selected.push_back(match); file = match.file; lastStart = match.byteOffset;
-            end = match.byteOffset + match.keyword.size(); first = false;
+            end = match.byteOffset + matchLength(match); first = false;
         }
     }
     return selected;

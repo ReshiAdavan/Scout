@@ -112,7 +112,7 @@ inline void printFile(const std::string& file, const std::vector<const Match*>& 
             for (const auto* m : hit->second) {
                 const size_t start = m->column - 1;
                 auto c = colors.find(label(*m));
-                spans.push_back({start, start + m->keyword.size(), c == colors.end() ? kPalette[0] : c->second});
+                spans.push_back({start, start + matchLength(*m), c == colors.end() ? kPalette[0] : c->second});
             }
             std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) { return a.start < b.start; });
             out << "  " << (color ? kLineNo : "") << prefix << (color ? kReset : "");

@@ -19,6 +19,7 @@ struct Match {
     std::string text{}, id{}, tag{};
     size_t startLine = 0, startCharacter = 0, endLine = 0, endCharacter = 0;
     bool validUtf8 = true;
+    size_t length = 0;  // original bytes matched; 0 means keyword.size() (bytes tokenizer)
 
     bool operator==(const Match& other) const {
         return file == other.file &&
@@ -26,6 +27,8 @@ struct Match {
                keyword == other.keyword;
     }
 };
+
+inline size_t matchLength(const Match& m) { return m.length ? m.length : m.keyword.size(); }
 
 // Custom hash function for unordered_set<Match>
 namespace std {

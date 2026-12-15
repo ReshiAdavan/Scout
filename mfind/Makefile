@@ -3,7 +3,7 @@ CXXFLAGS := -std=c++17 -pthread -O2 -Wall -Wextra
 INCLUDES := -I. -Icore -Ihelpers -Iqueues -Iwalkers -Iworkers
 
 MFIND_SRCS := mfind.cpp core/fileCache.cpp helpers/ignoreRules.cpp
-TEST_SRCS  := tests/tests_main.cpp tests/test_ahoCorasick.cpp tests/test_matchIndex.cpp tests/test_search.cpp core/fileCache.cpp helpers/ignoreRules.cpp
+TEST_SRCS  := tests/tests_main.cpp tests/test_ahoCorasick.cpp tests/test_tokenizers.cpp tests/test_matchIndex.cpp tests/test_search.cpp core/fileCache.cpp helpers/ignoreRules.cpp
 
 .PHONY: all build test clean
 

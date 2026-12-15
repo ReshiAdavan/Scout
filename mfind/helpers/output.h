@@ -19,6 +19,16 @@ inline std::string jsonString(const std::string& value) {
     out += '"';
     return out;
 }
+// Keeps one record per line in the text format: control characters in context are shown escaped.
+inline std::string escapeControl(const std::string& value) {
+    std::string out; out.reserve(value.size());
+    for (unsigned char c : value) {
+        if (c == '\n') out += "\\n"; else if (c == '\r') out += "\\r"; else if (c == '\t') out += ' ';
+        else if (c < 32 || c == 127) { static const char hex[] = "0123456789abcdef"; out += "\\x"; out += hex[c >> 4]; out += hex[c & 15]; }
+        else out += static_cast<char>(c);
+    }
+    return out;
+}
 inline std::string csvString(const std::string& value) {
     std::string out = "\"";
     for (char c : value) { out += c; if (c == '"') out += '"'; }
@@ -58,7 +68,7 @@ inline void printResults(const std::vector<Match>& matches, const Options& optio
         else if (options.format == "jsonl") out << matchJson(m) << '\n';
         else if (options.format == "csv") out << csvString(m.file) << ',' << csvString(m.keyword) << ',' << m.byteOffset << ',' << m.line << ',' << m.column << ',' << csvString(m.text) << ',' << csvString(m.context) << ',' << csvString(m.id.empty() ? m.keyword : m.id) << ',' << csvString(m.tag) << '\n';
         else if (options.format == "editor") out << m.file << ':' << m.line << ':' << m.column << ':' << m.text << '\n';
-        else out << m.file << ':' << m.line << ':' << m.column << " | " << (color ? "\033[36m" : "") << m.keyword << (color ? "\033[0m" : "") << " | " << m.context << '\n';
+        else out << m.file << ':' << m.line << ':' << m.column << " | " << (color ? "\033[36m" : "") << m.keyword << (color ? "\033[0m" : "") << " | " << escapeControl(m.context) << '\n';
     }
     if (options.format == "json") out << "]}\n";
     out.flush();

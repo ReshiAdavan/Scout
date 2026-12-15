@@ -87,7 +87,9 @@ bool IgnoreRules::shouldIgnore(const std::filesystem::path& path) const {
     return ignored;
 }
 std::vector<std::string> collectFiles(const std::filesystem::path& root, const IgnoreRules& overrides) {
-    if (!std::filesystem::is_directory(root)) throw std::runtime_error("Not a directory: " + root.string());
+    std::error_code error;
+    if (!std::filesystem::exists(root, error)) throw std::runtime_error("No such directory: " + root.string());
+    if (!std::filesystem::is_directory(root, error)) throw std::runtime_error("Not a directory: " + root.string());
     std::vector<std::string> files;
     walk(root, IgnoreRules(), overrides, files);
     std::sort(files.begin(), files.end());

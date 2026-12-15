@@ -95,3 +95,30 @@ TEST(AhoCorasick_CaseInsensitivePreservesPatternIdentity) {
     EXPECT_EQ(matches.size(), size_t(4));
     EXPECT_EQ(matches[0].first, size_t(1)); EXPECT_EQ(matches[0].second, std::string("Foo"));
 }
+
+#include <random>
+// Dense-table matcher agrees with a naive search on random small alphabets,
+// with and without ASCII case folding.
+TEST(AhoCorasick_DenseTableMatchesNaiveSearch) {
+    std::mt19937 rng(12345);
+    const std::string alphabet = "abAB_-\xc3\xa9";
+    auto randomString = [&](size_t length) {
+        std::string s; for (size_t i = 0; i < length; ++i) s += alphabet[rng() % alphabet.size()]; return s;
+    };
+    auto lower = [](std::string s) { for (auto& c : s) if (c >= 'A' && c <= 'Z') c += 32; return s; };
+    for (int round = 0; round < 200; ++round) {
+        const bool fold = round % 2;
+        AhoCorasick ac(fold);
+        std::vector<std::string> words;
+        for (int k = 0; k < 1 + int(rng() % 6); ++k) { words.push_back(randomString(1 + rng() % 4)); ac.addKeyword(words.back()); }
+        ac.build();
+        const std::string text = randomString(rng() % 200);
+        std::vector<std::pair<size_t, std::string>> expected;
+        for (const auto& w : words)
+            for (size_t i = 0; i + w.size() <= text.size(); ++i)
+                if ((fold ? lower(text.substr(i, w.size())) == lower(w) : text.compare(i, w.size(), w) == 0)) expected.emplace_back(i, w);
+        auto actual = ac.search(text);
+        std::sort(expected.begin(), expected.end()); std::sort(actual.begin(), actual.end());
+        EXPECT_TRUE(actual == expected);
+    }
+}

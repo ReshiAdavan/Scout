@@ -6,14 +6,18 @@
 #include <unistd.h>
 #include "unicode.h"
 inline std::string jsonString(const std::string& value) {
-    std::ostringstream out; out << '"';
+    static const char hex[] = "0123456789abcdef";
+    std::string out; out.reserve(value.size() + 2); out += '"';
     for (size_t i = 0; i < value.size();) {
-        unsigned char c = value[i]; size_t n = utf8Length(value, i);
-        if (c == '"' || c == '\\') { out << '\\' << c; ++i; }
-        else if (c < 32 || !n) { out << "\\u00" << std::hex << std::setw(2) << std::setfill('0') << unsigned(c) << std::dec; ++i; }
-        else { out << value.substr(i, n); i += n; }
+        unsigned char c = value[i];
+        if (c >= 32 && c < 0x80 && c != '"' && c != '\\') { out += static_cast<char>(c); ++i; continue; }
+        size_t n = utf8Length(value, i);
+        if (c == '"' || c == '\\') { out += '\\'; out += static_cast<char>(c); ++i; }
+        else if (c < 32 || !n) { out += "\\u00"; out += hex[c >> 4]; out += hex[c & 15]; ++i; }
+        else { out.append(value, i, n); i += n; }
     }
-    return out.str() + '"';
+    out += '"';
+    return out;
 }
 inline std::string csvString(const std::string& value) {
     std::string out = "\"";

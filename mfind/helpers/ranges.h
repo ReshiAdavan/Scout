@@ -1,6 +1,6 @@
 #pragma once
 #include "unicode.h"
-#include "../core/matchIndex.h"
+#include "../core/match.h"
 #include <tuple>
 inline void annotateRanges(std::vector<Match>& matches, const std::string& text) {
     std::vector<std::tuple<size_t, size_t, bool>> endpoints;

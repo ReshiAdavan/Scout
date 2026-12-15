@@ -1,7 +1,11 @@
 #pragma once
-#include "fileCache.h"
-#include "matchIndex.h"
-#include "../helpers/searchHelper.h"
+#include "match.h"
+#include "ahoCorasick.h"
+#include "../helpers/scanError.h"
+#include "../helpers/ignoreRules.h"
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include "../helpers/cli.h"
 #include "../helpers/ranges.h"
 #include "../helpers/cacheSafety.h"

@@ -14,7 +14,7 @@ Review PRs #9–#21 in ascending order. Each has one commit relative to its name
 - Benchmark: 24 cold/warm/mode/workload combinations checked against exact reference results; sample committed under bench/.
 - `git diff --check`: passed.
 
-Sanitizer builds used Clang C++17, `-pthread -O1 -g`, and either `-fsanitize=thread` or `-fsanitize=address,undefined`. CLI builds compile mfind.cpp, core/fileCache.cpp and helpers/ignoreRules.cpp from mfind/ with `-I. -Icore -Ihelpers -Iqueues -Iwalkers -Iworkers`; pass the resulting executable to the Python scripts. Unit builds use the test sources listed in the Makefile. Sanitizer findings are platform/workload-specific evidence, not a proof of race or memory safety for every input.
+Sanitizer builds used Clang C++17, `-pthread -O1 -g`, and either `-fsanitize=thread` or `-fsanitize=address,undefined`. CLI builds compile mfind.cpp and helpers/ignoreRules.cpp from mfind/ with `-I. -Icore -Ihelpers`; pass the resulting executable to the Python scripts. Unit builds use the test sources listed in the Makefile. Sanitizer findings are platform/workload-specific evidence, not a proof of race or memory safety for every input.
 
 ## Decisions to review
 

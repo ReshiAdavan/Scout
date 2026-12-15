@@ -1,65 +1,46 @@
 #include "test_framework.h"
-#include "../helpers/searchHelper.h"
+#include "../core/searchSession.h"
 #include <filesystem>
-#include "../core/fileCache.h"
 #include <unistd.h>
 
-TEST(Search_ChunkBoundariesMatchWholeBuffer) {
-    char name[] = "/tmp/scout-search-XXXXXX";
-    int fd = mkstemp(name); close(fd);
-    struct Cleanup { const char* path; ~Cleanup() { std::filesystem::remove(path); } } cleanup{name};
+namespace {
+struct TempDir {
+    std::filesystem::path path;
+    TempDir() { char name[] = "/tmp/scout-test-XXXXXX"; path = mkdtemp(name); }
+    ~TempDir() { std::filesystem::remove_all(path); }
+};
+}
+
+// Session results equal a naive search, including matches near buffer and page boundaries.
+TEST(Session_MatchesNaiveSearchAcrossBoundaries) {
+    TempDir dir;
     const std::string text = std::string(4093, 'x') + "abcdefabcdef" + std::string(8190, 'a') + "foo";
-    { std::ofstream out(name); out << text; }
-    AhoCorasick ac;
-    for (auto word : {"abc", "abcdef", "bc", "aa", "foo"}) ac.addKeyword(word);
-    ac.build();
-    auto expected = ac.search(text); std::sort(expected.begin(), expected.end());
-    for (size_t size : {size_t(1), size_t(8), size_t(4096), size_t(8192)}) {
+    { std::ofstream out(dir.path / "a.txt"); out << text; }
+    const std::vector<std::string> words = {"abc", "abcdef", "bc", "aa", "foo"};
+    std::vector<std::pair<size_t, std::string>> expected;
+    for (const auto& w : words) for (size_t i = 0; i + w.size() <= text.size(); ++i) if (text.compare(i, w.size(), w) == 0) expected.emplace_back(i, w);
+    Options options; options.root = dir.path.string(); options.keywords = "";
+    for (size_t threads : {size_t(1), size_t(4)}) {
+        options.threads = threads;
+        SearchSession session;
         std::vector<std::pair<size_t, std::string>> actual;
-        for (const auto& m : searchFile(name, ac, size)) actual.emplace_back(m.byteOffset, m.keyword);
-        std::sort(actual.begin(), actual.end());
+        for (const auto& m : session.scan(options, words)) actual.emplace_back(m.byteOffset, m.keyword);
+        std::sort(actual.begin(), actual.end()); std::sort(expected.begin(), expected.end());
         EXPECT_TRUE(actual == expected);
     }
 }
-TEST(Scanner_SerialCallbacksAndZeroThreads) {
-    AhoCorasick ac; ac.addKeyword("aa"); ac.build();
-    const auto caller = std::this_thread::get_id();
-    size_t count = 0;
-    ChunkScanner::scan(std::string(10000, 'a'), ac, [&](size_t, const std::string&, const std::string&) {
-        EXPECT_TRUE(std::this_thread::get_id() == caller); ++count;
-    }, 0, 0);
-    EXPECT_EQ(count, size_t(9999));
-}
-TEST(Scanner_EmptyPatterns) {
-    AhoCorasick ac; ac.build(); size_t count = 0;
-    ChunkScanner::scan("abc", ac, [&](size_t, const std::string&, const std::string&) { ++count; });
-    EXPECT_EQ(count, size_t(0));
+
+TEST(Snapshot_FingerprintDetectsSameSizeEdits) {
+    TempDir dir; const auto file = (dir.path / "f").string();
+    std::string buffer;
+    { std::ofstream out(file); out << "foo"; }
+    readSnapshot(file, buffer); const auto before = fingerprintBytes(buffer.data(), buffer.size());
+    { std::ofstream out(file); out << "bar"; }
+    readSnapshot(file, buffer);
+    EXPECT_TRUE(fingerprintBytes(buffer.data(), buffer.size()) != before);
+    EXPECT_EQ(buffer, std::string("bar"));
 }
 
-TEST(FileCache_ConcurrentReadersAndWriters) {
-    char name[] = "/tmp/scout-cache-XXXXXX";
-    int fd = mkstemp(name); close(fd);
-    struct Cleanup { const char* path; ~Cleanup() { std::filesystem::remove(path); } } cleanup{name};
-    FileCache cache;
-    std::vector<std::thread> workers;
-    for (int i = 0; i < 8; ++i) workers.emplace_back([&] {
-        for (int j = 0; j < 1000; ++j) { cache.update(name); cache.isChanged(name); }
-    });
-    for (auto& worker : workers) worker.join();
-    EXPECT_FALSE(cache.isChanged(name));
-}
-
-TEST(FileCache_DetectsSameTimestampContentChanges) {
-    char name[] = "/tmp/scout-fingerprint-XXXXXX";
-    int fd = mkstemp(name); close(fd);
-    struct Cleanup { const char* path; ~Cleanup() { std::filesystem::remove(path); } } cleanup{name};
-    { std::ofstream out(name); out << "foo"; }
-    const auto time = std::filesystem::last_write_time(name);
-    FileCache cache; cache.update(name);
-    { std::ofstream out(name); out << "bar"; }
-    std::filesystem::last_write_time(name, time);
-    EXPECT_TRUE(cache.isChanged(name));
-}
 TEST(Ignore_ScopedRulesNegationAndPruning) {
     char name[] = "/tmp/scout-ignore-XXXXXX"; EXPECT_TRUE(mkdtemp(name));
     const std::filesystem::path root(name);
@@ -91,17 +72,12 @@ TEST(MatchModes_NestedTouchingAndTies) {
     EXPECT_EQ(tie[0].keyword, std::string("foo"));
 }
 
-TEST(Search_DisappearingFileIsRetryable) {
-    char name[] = "/tmp/scout-disappearing-XXXXXX";
-    int fd = mkstemp(name); close(fd); std::filesystem::remove(name);
-    bool fingerprintRetry = false, searchRetry = false;
-    try { FileCache::fingerprint(name); } catch (const RetryScan&) { fingerprintRetry = true; }
-    AhoCorasick ac; ac.addKeyword("foo"); ac.build();
-    try { searchFile(name, ac); } catch (const RetryScan&) { searchRetry = true; }
-    EXPECT_TRUE(fingerprintRetry); EXPECT_TRUE(searchRetry);
+TEST(Snapshot_DisappearingFileIsRetryable) {
+    TempDir dir; std::string buffer; bool retry = false;
+    try { readSnapshot((dir.path / "missing").string(), buffer); } catch (const RetryScan&) { retry = true; }
+    EXPECT_TRUE(retry);
 }
 
-#include "../core/searchSession.h"
 // Unchanged watch rounds reuse the compiled matcher; a keyword change rebuilds it.
 TEST(Session_ReusesMatcherAcrossRounds) {
     char name[] = "/tmp/scout-session-XXXXXX"; EXPECT_TRUE(mkdtemp(name));

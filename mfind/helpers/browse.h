@@ -6,6 +6,7 @@
 // The model and renderer are pure (state in, lines out) so they can be unit
 // tested; only runBrowse() touches the terminal.
 #include "configReload.h"
+#include "fsWatch.h"
 #include "pretty.h"
 #include "watchOutput.h"
 #include <chrono>
@@ -325,21 +326,27 @@ inline int runBrowse(int argc, char** argv, Config active) {
     const bool color = active.options.color != "never";
     auto lastScan = Clock::now() - std::chrono::hours(1);
     bool initial = true, forceScan = true;
+    fswatch::Gate gate;
     while (!stopFlag || *stopFlag) {
         const auto now = Clock::now();
         if (forceScan || now - lastScan >= std::chrono::milliseconds(active.options.pollMs)) {
-            const auto started = Clock::now();
-            try {
-                auto matches = reloadAndRun(argc, argv, session, active, configError, initial,
-                                            [&](const std::string& message) { state.status = message; });
-                state.searched = session.scannedFiles + session.cacheHits;
-                state.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
-                update(state, std::move(matches), initial);
-                initial = false;
-            } catch (const RetryScan&) { state.status = "files changed during scan; retrying"; }
-            catch (const std::exception& error) {
-                if (initial) throw;  // startup stays strict
-                state.status = std::string("error: ") + error.what();  // e.g. root removed; keep last results
+            const auto& o = active.options;
+            if (forceScan) gate.requestScan();
+            if (gate.shouldScan(o.watchBackend, {o.root, {o.keywords, o.config}, {o.cache}}) || initial) {
+                const auto started = Clock::now();
+                try {
+                    auto matches = reloadAndRun(argc, argv, session, active, configError, initial,
+                                                [&](const std::string& message) { state.status = message; });
+                    state.searched = session.scannedFiles + session.cacheHits;
+                    state.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+                    update(state, std::move(matches), initial);
+                    initial = false;
+                } catch (const RetryScan&) { state.status = "files changed during scan; retrying"; gate.requestScan(); }
+                catch (const std::exception& error) {
+                    if (initial) throw;  // startup stays strict
+                    state.status = std::string("error: ") + error.what();  // e.g. root removed; keep last results
+                    gate.requestScan();
+                }
             }
             lastScan = Clock::now(); forceScan = false;
         }

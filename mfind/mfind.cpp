@@ -4,6 +4,7 @@
 #include "helpers/matchView.h"
 #include "helpers/statistics.h"
 #include "helpers/watchOutput.h"
+#include "helpers/fsWatch.h"
 #include <csignal>
 #include <chrono>
 #include <thread>
@@ -53,6 +54,8 @@ int main(int argc, char** argv) {
                 "\n"
                 "Watching and caching\n"
                 "  --watch [--poll-ms N]    re-search on changes and print added/removed matches\n"
+                "  --watch-backend B        auto (default) | events | poll; events skip idle rounds\n"
+                "  --verify-content         hash every file each round instead of trusting stat\n"
                 "  --cache FILE             reuse results across runs (Scout snapshot files only)\n"
                 "  --index-mb N             retained-result budget (default 64)\n"
                 "  --threads N              scanning threads (default 4)\n"
@@ -77,7 +80,18 @@ int main(int argc, char** argv) {
         options = active.options;
         std::string configError;
         bool firstRound = true;
+        fswatch::Gate gate;
+        const auto pause = [&] {
+            for (size_t waited = 0; running && waited < options.pollMs; waited += 50)
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min<size_t>(50, options.pollMs - waited)));
+        };
         while (running) {
+            // Between rounds, filesystem events decide whether anything needs to be read at all.
+            // The watcher starts before the first round so nothing written during it is missed.
+            if (options.watch && !gate.shouldScan(options.watchBackend, {options.root, {options.keywords, options.config}, {options.cache}}) && !firstRound) {
+                pause();
+                continue;
+            }
             const auto started = std::chrono::steady_clock::now();
             std::vector<Match> matches;
             try {
@@ -88,8 +102,8 @@ int main(int argc, char** argv) {
             catch (const RetryScan& error) {
                 if (!options.watch) throw;
                 std::cerr << "mfind: retrying changed filesystem snapshot: " << error.what() << '\n';
-                for (size_t waited = 0; running && waited < options.pollMs; waited += 50)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(std::min<size_t>(50, options.pollMs - waited)));
+                gate.requestScan();
+                pause();
                 continue;
             }
             options = active.options;
@@ -105,8 +119,7 @@ int main(int argc, char** argv) {
             if (options.stats) printStatistics(matches, options, words, session,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
             if (!options.watch) return matches.empty() ? 1 : 0;
-            for (size_t waited = 0; running && waited < options.pollMs; waited += 50)
-                std::this_thread::sleep_for(std::chrono::milliseconds(std::min<size_t>(50, options.pollMs - waited)));
+            pause();
         }
         return 0;
     } catch (const std::exception& error) { std::cerr << "mfind: " << error.what() << '\n'; return 2; }

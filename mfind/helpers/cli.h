@@ -17,7 +17,8 @@ struct Options {
     size_t threads = 4, pollMs = 1000;
     std::vector<std::string> extensions, requireAll, requireAny;
     std::string config, profile, cache, tokenizer = "bytes";
-    bool subword = false;
+    bool subword = false, verifyContent = false;
+    std::string watchBackend = "auto";
     size_t indexBytes = 64 * 1024 * 1024;
     std::vector<KeywordRule> rules;
     std::set<std::string> explicitOptions;
@@ -49,6 +50,8 @@ inline Options parseOptions(int argc, char** argv) {
         else if (!positional && arg == "--tokenizer") options.tokenizer = value();
         else if (!positional && arg == "--subword") options.subword = true;
         else if (!positional && arg == "--browse") options.browse = true;
+        else if (!positional && arg == "--verify-content") options.verifyContent = true;
+        else if (!positional && arg == "--watch-backend") options.watchBackend = value();
         else if (!positional && arg == "--watch") options.watch = true;
         else if (!positional && arg == "--ignore-case") options.ignoreCase = true;
         else if (!positional && arg == "--whole-word") options.wholeWord = true;
@@ -77,6 +80,7 @@ inline Options parseOptions(int argc, char** argv) {
     if (!options.explicitOptions.count("--format") && !options.watch && (isatty(STDOUT_FILENO) || options.explicitOptions.count("--context"))) options.format = "pretty";
     if (options.browse && (options.watch || options.countOnly || options.filesOnly || options.explicitOptions.count("--format") || options.explicitOptions.count("--context")))
         throw std::runtime_error("--browse cannot be combined with --watch, --format, --count, --files-with-matches or line context");
+    if (options.watchBackend != "auto" && options.watchBackend != "events" && options.watchBackend != "poll") throw std::runtime_error("Watch backend must be auto, events or poll");
     if (options.countOnly && options.filesOnly) throw std::runtime_error("Choose --count or --files-with-matches");
     if ((options.countOnly || options.filesOnly) && options.watch) throw std::runtime_error("--count and --files-with-matches do not support --watch");
     if (options.explicitOptions.count("--context") && options.format != "pretty") throw std::runtime_error("Line context (-A/-B/-C) requires --format pretty");

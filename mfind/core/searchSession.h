@@ -38,7 +38,7 @@ inline std::vector<std::string> loadKeywords(const std::string& path) {
     return words;
 }
 class SearchSession {
-    struct Entry { uint64_t hash; std::vector<Match> matches; };
+    struct Entry { uint64_t hash; std::vector<Match> matches; FileStat stat{}; };
     std::map<std::string, Entry> entries;
     std::vector<std::string> keywords;
     bool ignoreCase = false, wholeWord = false;
@@ -55,11 +55,12 @@ class SearchSession {
         std::ifstream input(path, std::ios::binary);
         std::string magic, identity;
         size_t count = 0;
-        if (!(input >> magic >> std::quoted(identity) >> count) || magic != "SCOUT3" || identity != expected || count > 1000000) return;
+        if (!(input >> magic >> std::quoted(identity) >> count) || magic != "SCOUT4" || identity != expected || count > 1000000) return;
         std::map<std::string, Entry> loaded; size_t total = 0;
         for (size_t i = 0; i < count; ++i) {
             std::string file; Entry entry{}; size_t matches = 0;
-            if (!(input >> std::quoted(file) >> entry.hash >> matches) || file.size() > 1048576 || matches > 1000000) return;
+            FileStat& st = entry.stat;
+            if (!(input >> std::quoted(file) >> entry.hash >> st.device >> st.inode >> st.size >> st.mtimeSec >> st.mtimeNsec >> st.ctimeSec >> st.ctimeNsec >> matches) || file.size() > 1048576 || matches > 1000000) return;
             for (size_t j = 0; j < matches; ++j) {
                 Match m; m.file = file;
                 if (!(input >> m.byteOffset >> m.line >> m.column >> std::quoted(m.keyword) >> std::quoted(m.context) >> std::quoted(m.text) >> m.startLine >> m.startCharacter >> m.endLine >> m.endCharacter >> m.validUtf8)) return;
@@ -87,9 +88,11 @@ class SearchSession {
         int fd = mkstemp(name.data()); if (fd < 0) throw std::runtime_error("Cannot create cache temporary file");
         try {
             std::ostringstream out;
-            out << "SCOUT3\n" << std::quoted(signature) << '\n' << entries.size() << '\n';
+            out << "SCOUT4\n" << std::quoted(signature) << '\n' << entries.size() << '\n';
             for (const auto& entry : entries) {
-                out << std::quoted(entry.first) << ' ' << entry.second.hash << ' ' << entry.second.matches.size() << '\n';
+                const FileStat& st = entry.second.stat;
+                out << std::quoted(entry.first) << ' ' << entry.second.hash << ' ' << st.device << ' ' << st.inode << ' ' << st.size << ' '
+                    << st.mtimeSec << ' ' << st.mtimeNsec << ' ' << st.ctimeSec << ' ' << st.ctimeNsec << ' ' << entry.second.matches.size() << '\n';
                 for (const auto& m : entry.second.matches) out << m.byteOffset << ' ' << m.line << ' ' << m.column << ' ' << std::quoted(m.keyword) << ' ' << std::quoted(m.context) << ' ' << std::quoted(m.text) << ' ' << m.startLine << ' ' << m.startCharacter << ' ' << m.endLine << ' ' << m.endCharacter << ' ' << m.validUtf8 << '\n';
             }
             // Write through the descriptor mkstemp opened; never reopen the path.
@@ -168,9 +171,9 @@ class SearchSession {
     }
 public:
     size_t matcherBuilds = 0;
-    size_t scannedFiles = 0, cacheHits = 0, scannedBytes = 0, retainedBytes = 0, evictedFiles = 0;
+    size_t readFiles = 0, readBytes = 0, scannedFiles = 0, cacheHits = 0, scannedBytes = 0, retainedBytes = 0, evictedFiles = 0;
     std::vector<Match> scan(const Options& options, const std::vector<std::string>& words) try {
-        scannedFiles = cacheHits = scannedBytes = 0;
+        readFiles = readBytes = scannedFiles = cacheHits = scannedBytes = 0;
         cachesafety::validateDestination(options.cache, {options.keywords, options.config});
         std::ostringstream identity;
         identity << std::quoted(std::filesystem::absolute(options.root).lexically_normal().string()) << ' ' << options.ignoreCase << options.wholeWord << ' ' << options.tokenizer << options.subword;
@@ -202,7 +205,7 @@ public:
         std::vector<Match> results;
         // One bounded pool of workers pulls files in order. Each worker reads a file once and
         // derives the fingerprint, matches and coordinates from that single buffer.
-        struct Slot { bool hit = false, scanned = false; size_t bytes = 0; Entry entry; };
+        struct Slot { bool hit = false, scanned = false, read = false; size_t bytes = 0; FileStat stat{}; Entry entry; };
         std::vector<Slot> slots(files.size());
         std::atomic<size_t> next{0};
         std::atomic<bool> failed{false};
@@ -212,12 +215,16 @@ public:
             for (size_t i; !failed && (i = next.fetch_add(1)) < files.size();) {
                 try {
                     const auto& file = files[i];
-                    readSnapshot(file, buffer);
-                    const uint64_t hash = fingerprintBytes(buffer.data(), buffer.size());
                     auto cached = entries.find(file);
+                    // Stat pre-check: an unchanged file version is not read at all (unless --verify-content).
+                    if (cached != entries.end() && !options.verifyContent && cached->second.stat.valid() &&
+                        cached->second.stat == statFile(file)) { slots[i].hit = true; continue; }
+                    slots[i].stat = readSnapshot(file, buffer);
+                    slots[i].read = true;
+                    const uint64_t hash = fingerprintBytes(buffer.data(), buffer.size());
                     if (cached != entries.end() && cached->second.hash == hash) { slots[i].hit = true; continue; }
                     slots[i].scanned = true; slots[i].bytes = buffer.size();
-                    slots[i].entry = Entry{hash, matchBuffer(file, buffer, ac, kind, options, normalized)};
+                    slots[i].entry = Entry{hash, matchBuffer(file, buffer, ac, kind, options, normalized), slots[i].stat};
                 } catch (...) {
                     std::lock_guard<std::mutex> lock(failureMutex);
                     if (!failure) failure = std::current_exception();
@@ -233,7 +240,8 @@ public:
         for (auto& thread : pool) thread.join();
         if (failure) std::rethrow_exception(failure);
         for (size_t i = 0; i < files.size(); ++i) {
-            if (slots[i].hit) { ++cacheHits; continue; }
+            if (slots[i].read) { ++readFiles; readBytes += slots[i].stat.size; }
+            if (slots[i].hit) { ++cacheHits; if (slots[i].read) entries[files[i]].stat = slots[i].stat; continue; }
             ++scannedFiles; scannedBytes += slots[i].bytes;
             entries[files[i]] = std::move(slots[i].entry);
         }

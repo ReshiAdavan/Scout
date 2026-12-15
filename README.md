@@ -85,7 +85,7 @@ keyword "old-call" "deprecated-api" "old_call"
 
 Nested `.gitignore` files apply within their directories. Root `.scoutignore` adds exclusions. Traversal prunes ignored trees and skips symbolic links, `.git`, `.cache` and `.match_index`. Supported glob/negation semantics and limitations are [documented here](docs/changes/SC-13.md); Git global excludes and `.git/info/exclude` are not consulted. Traversal/read failures are errors rather than silently incomplete searches.
 
-Warm searches verify content fingerprints and reuse canonical matches. This avoids rematching but still reads files to fingerprint them. Fingerprints use noncryptographic FNV-1a. Optional `--cache FILE` snapshots are versioned, query/root-specific and atomically replaced. Invalid or incompatible snapshots rebuild. Legacy caches are not reused.
+Warm searches skip files whose device, inode, size, mtime and ctime are unchanged; other files are read and fingerprinted (noncryptographic FNV-1a) and only rematched when the fingerprint changed. `--verify-content` fingerprints every file every round instead of trusting stat. `--watch` uses inotify (Linux) or FSEvents (macOS) to skip rounds when nothing changed, with a full round every 30 s and on lost events; `--watch-backend poll` turns this off and `events` makes a missing backend an error. See [SC-31](docs/changes/SC-31.md). Optional `--cache FILE` snapshots are versioned, query/root-specific and atomically replaced. Invalid or incompatible snapshots rebuild. Legacy caches are not reused.
 
 `--index-mb` bounds estimated retained match payload, **not total RSS**. Current results, per-file snapshots, containers and workers use additional memory. Evicted entries are rescanned; output is never truncated. Changed files are currently read into memory for coordinates. See [cache and watch design](docs/changes/SC-20.md).
 
@@ -109,7 +109,7 @@ All changes are proposed for owner review; this list does not imply they are mer
 | [SC-21 / #20](https://github.com/ReshiAdavan/Scout/pull/20) | UTF-16 editor ranges |
 | [SC-22 / #21](https://github.com/ReshiAdavan/Scout/pull/21) | Full-stack regression tests, CI, benchmarks and documentation |
 
-The original unchecked README features are covered by SC-15 through SC-21. Scope remains literal search: Unicode case folding, a full LSP server, OS event watchers and a hard process-memory cap are not implemented.
+The original unchecked README features are covered by SC-15 through SC-21. Scope remains literal search: Unicode case folding, a full LSP server and a hard process-memory cap are not implemented.
 
 ## Benchmarks
 

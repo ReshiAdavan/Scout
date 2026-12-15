@@ -116,3 +116,23 @@ TEST(Session_ReusesMatcherAcrossRounds) {
     EXPECT_EQ(session.scan(options, {"bar"}).size(), size_t(1));
     EXPECT_EQ(session.matcherBuilds, size_t(2));
 }
+
+#include "../helpers/browse.h"
+// Browse navigation crosses files, filters keep the selection, and narrow panes truncate from the left.
+TEST(Browse_NavigationFilterAndFit) {
+    browse::State s;
+    std::vector<Match> all = {{"a.txt",0,"foo",""},{"a.txt",9,"foo",""},{"b.txt",0,"bar",""}};
+    browse::update(s, all, true);
+    EXPECT_EQ(s.groups.size(), size_t(2));
+    browse::moveMatch(s, 1); browse::moveMatch(s, 1);
+    EXPECT_EQ(s.file, size_t(1)); EXPECT_EQ(s.match, size_t(0));
+    browse::moveMatch(s, -1);
+    EXPECT_EQ(s.file, size_t(0)); EXPECT_EQ(s.match, size_t(1));
+    for (auto k : {"/", "B", "A", "R", "\r"}) browse::handleKey(s, k);
+    EXPECT_EQ(s.filter, std::string("BAR")); EXPECT_EQ(s.groups.size(), size_t(1));
+    browse::handleKey(s, "\033");
+    EXPECT_EQ(s.groups.size(), size_t(2)); EXPECT_EQ(s.file, size_t(1));
+    EXPECT_FALSE(browse::handleKey(s, "q"));
+    EXPECT_EQ(browse::fit("src/very/long/path.txt", 10), std::string("…/path.txt"));
+    EXPECT_EQ(browse::displayWidth(browse::fit("ab", 5)), size_t(5));
+}

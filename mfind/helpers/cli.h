@@ -12,7 +12,7 @@ struct KeywordRule { std::string id, tag, pattern; };
 struct Options {
     std::string root = ".", keywords = "keywords.txt", color = "auto", format = "text", matchMode = "all";
     size_t contextBefore = 0, contextAfter = 0;
-    bool countOnly = false, filesOnly = false;
+    bool countOnly = false, filesOnly = false, browse = false;
     bool watch = false, help = false, version = false, ignoreCase = false, wholeWord = false, stats = false;
     size_t threads = 4, pollMs = 1000;
     std::vector<std::string> extensions, requireAll, requireAny;
@@ -48,6 +48,7 @@ inline Options parseOptions(int argc, char** argv) {
         else if (!positional && (arg == "-h")) options.help = true;
         else if (!positional && arg == "--tokenizer") options.tokenizer = value();
         else if (!positional && arg == "--subword") options.subword = true;
+        else if (!positional && arg == "--browse") options.browse = true;
         else if (!positional && arg == "--watch") options.watch = true;
         else if (!positional && arg == "--ignore-case") options.ignoreCase = true;
         else if (!positional && arg == "--whole-word") options.wholeWord = true;
@@ -74,6 +75,8 @@ inline Options parseOptions(int argc, char** argv) {
     applyProfile(options);
     // Pretty output is the default only for an interactive terminal; pipes and scripts keep `text`.
     if (!options.explicitOptions.count("--format") && !options.watch && (isatty(STDOUT_FILENO) || options.explicitOptions.count("--context"))) options.format = "pretty";
+    if (options.browse && (options.watch || options.countOnly || options.filesOnly || options.explicitOptions.count("--format") || options.explicitOptions.count("--context")))
+        throw std::runtime_error("--browse cannot be combined with --watch, --format, --count, --files-with-matches or line context");
     if (options.countOnly && options.filesOnly) throw std::runtime_error("Choose --count or --files-with-matches");
     if ((options.countOnly || options.filesOnly) && options.watch) throw std::runtime_error("--count and --files-with-matches do not support --watch");
     if (options.explicitOptions.count("--context") && options.format != "pretty") throw std::runtime_error("Line context (-A/-B/-C) requires --format pretty");

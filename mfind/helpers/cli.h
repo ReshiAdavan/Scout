@@ -21,6 +21,7 @@ struct Options {
     std::string watchBackend = "auto";
     size_t indexBytes = 64 * 1024 * 1024;
     size_t maxFileBytes = size_t(256) * 1024 * 1024;
+    size_t sliceBytes = size_t(8) * 1024 * 1024;
     std::vector<KeywordRule> rules;
     std::set<std::string> explicitOptions;
 };
@@ -59,6 +60,7 @@ inline Options parseOptions(int argc, char** argv) {
         else if (!positional && arg == "--help") options.help = true;
         else if (!positional && arg == "--version") options.version = true;
         else if (!positional && arg == "--cache") options.cache = value();
+        else if (!positional && arg == "--slice-kb") options.sliceBytes = positiveNumber(value(), 1048576) * 1024;
         else if (!positional && arg == "--max-file-mb") options.maxFileBytes = positiveNumber(value(), 1048576) * 1024 * 1024;
         else if (!positional && arg == "--index-mb") options.indexBytes = positiveNumber(value(), 1024) * 1024 * 1024;
         else if (!positional && arg == "--stats") options.stats = true;

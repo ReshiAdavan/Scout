@@ -112,3 +112,32 @@ TEST(Browse_NavigationFilterAndFit) {
     EXPECT_EQ(browse::fit("src/very/long/path.txt", 10), std::string("…/path.txt"));
     EXPECT_EQ(browse::displayWidth(browse::fit("ab", 5)), size_t(5));
 }
+
+// SC-33: the block fingerprint does not depend on the thread count, and still sees one-byte edits.
+TEST(Fingerprint_IndependentOfThreads) {
+    std::string data(5 * 1024 * 1024 + 123, 'a');
+    for (size_t i = 0; i < data.size(); i += 4099) data[i] = char('a' + i % 26);
+    const uint64_t one = fingerprintBytes(data.data(), data.size(), 1);
+    EXPECT_EQ(fingerprintBytes(data.data(), data.size(), 4), one);
+    data[3 * 1024 * 1024] ^= 1;
+    EXPECT_TRUE(fingerprintBytes(data.data(), data.size(), 4) != one);
+    EXPECT_EQ(fingerprintBytes("abc", 3, 4), fnv1a("abc", 3));  // small files keep plain FNV-1a
+}
+
+// rangeSync(s) is the first position >= s that a walk from 0 visits.
+TEST(RangeSync_MatchesFullWalk) {
+    const char* pieces[] = {"a", "\r\n", "\r", "\n", "\xc3\xa9", "\xe4\xb8\xad", "\xf0\x9f\x98\x80", "\xff", "\xc3", "\x80", "\xe4\xb8"};
+    uint32_t seed = 7;
+    for (int round = 0; round < 200; ++round) {
+        std::string text;
+        for (int i = 0; i < 40; ++i) { seed = seed * 1103515245u + 12345u; text += pieces[(seed >> 16) % 11]; }
+        std::vector<bool> visited(text.size() + 1, false);
+        RangeWalker w;
+        while (w.pos < text.size()) { visited[w.pos] = true; w.advanceTo(text, w.pos + 1); }
+        visited[text.size()] = true;
+        for (size_t s = 0; s <= text.size(); ++s) {
+            size_t expect = s; while (!visited[expect]) ++expect;
+            EXPECT_EQ(rangeSync(text, s), expect);
+        }
+    }
+}

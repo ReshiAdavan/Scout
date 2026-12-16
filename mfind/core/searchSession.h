@@ -21,6 +21,8 @@
 #include <mutex>
 #include <thread>
 #include "../helpers/fileSnapshot.h"
+#include "parallel.h"
+#include <iterator>
 #include "../helpers/tokenizers.h"
 #include <cerrno>
 #include <sstream>
@@ -129,44 +131,141 @@ class SearchSession {
         }
         return *matcher;
     }
+    // Number of slices for a buffer: 1 up to --slice-kb, otherwise enough slices of at most that
+    // size, rounded up to a multiple of the thread count so the last round is not half idle.
+    static size_t sliceCount(size_t size, size_t sliceBytes, size_t threads) {
+        if (size <= sliceBytes) return 1;
+        size_t count = (size + sliceBytes - 1) / sliceBytes;
+        threads = std::max<size_t>(1, threads);
+        return (count + threads - 1) / threads * threads;
+    }
+    // Matches one file. Above --slice-kb the work is split into slices on `threads` threads:
+    // normalization, scanning, line counting and UTF-16 ranges all run per slice, and the
+    // result is identical to a single-slice run (docs/changes/SC-33.md).
     std::vector<Match> matchBuffer(const std::string& file, const std::string& text, const AhoCorasick& ac, tok::Kind kind,
-                                   const Options& options, tok::Normalized& normalized) const {
+                                   const Options& options, tok::Normalized& normalized, size_t threads) const {
         const auto& patterns = ac.getKeywords();  // as scanned (normalized when the tokenizer normalizes)
+        size_t maxLen = 0; for (const auto& p : patterns) maxLen = std::max(maxLen, p.size());
+        const size_t slices = sliceCount(text.size(), options.sliceBytes, threads);
+        // Slice bounds are positions the range walk visits (character starts, never inside \r\n),
+        // so normalizing or walking a slice on its own gives exactly the whole-file result.
+        std::vector<size_t> bounds(slices + 1, text.size());
+        bounds[0] = 0;
+        for (size_t i = 1; i < slices; ++i) bounds[i] = std::max(bounds[i - 1], rangeSync(text, text.size() / slices * i));
         struct Hit { size_t start, end; uint32_t id; };
-        std::vector<Hit> hits;
+        std::vector<std::vector<Hit>> hits(slices);  // per slice, by original start
+        const auto byStart = [](const Hit& a, const Hit& b) { return a.start != b.start ? a.start < b.start : a.id < b.id; };
         if (!patterns.empty()) {
             if (normalizes(kind, options.ignoreCase)) {
-                tok::normalize(kind, text, normalized);
-                ac.scan(normalized.text.data(), normalized.text.size(), [&](size_t start, uint32_t id) {
-                    const size_t s = normalized.from(start), e = normalized.to(start + patterns[id].size() - 1);
-                    if (tok::acceptSpan(kind, text, s, e, options.wholeWord, options.subword)) hits.push_back({s, e, id});
+                std::vector<tok::Normalized> storage;
+                tok::Normalized* parts = &normalized;
+                if (slices == 1) tok::normalize(kind, text, normalized);
+                else {
+                    storage.resize(slices); parts = storage.data();
+                    // Normalize into a thread-local object and move it in: the parts' headers share cache
+                    // lines, and writing them on every byte from several threads is false sharing.
+                    parallelFor(slices, threads, [&](size_t i) {
+                        tok::Normalized local; tok::normalize(kind, text, local, bounds[i], bounds[i + 1]); storage[i] = std::move(local);
+                    });
+                }
+                std::vector<size_t> partStart(slices + 1, 0);
+                for (size_t i = 0; i < slices; ++i) partStart[i + 1] = partStart[i] + parts[i].text.size();
+                // Normalized position (whole file) -> its part and the offset inside it.
+                const auto locate = [&](size_t g) {
+                    const size_t p = size_t(std::upper_bound(partStart.begin(), partStart.begin() + slices, g) - partStart.begin()) - 1;
+                    return std::make_pair(p, g - partStart[p]);
+                };
+                parallelFor(slices, threads, [&](size_t i) {
+                    const auto& part = parts[i];
+                    std::vector<Hit> found;  // local for the same false-sharing reason
+                    const auto accept = [&](size_t g, uint32_t id) {
+                        const auto first = locate(g), last = locate(g + patterns[id].size() - 1);
+                        const size_t s = parts[first.first].from(first.second), e = parts[last.first].to(last.second);
+                        if (tok::acceptSpan(kind, text, s, e, options.wholeWord, options.subword)) found.push_back({s, e, id});
+                    };
+                    ac.scan(part.text.data(), part.text.size(), [&](size_t k, uint32_t id) { accept(partStart[i] + k, id); });
+                    // Seam: matches that start near the end of this part and continue into later parts.
+                    if (i + 1 < slices && maxLen > 1 && !part.text.empty()) {
+                        const size_t tail = std::min(maxLen - 1, part.text.size()), want = tail + maxLen - 1;
+                        std::string seam = part.text.substr(part.text.size() - tail);
+                        for (size_t q = i + 1; q < slices && seam.size() < want; ++q) seam.append(parts[q].text, 0, want - seam.size());
+                        const size_t base = partStart[i + 1] - tail;
+                        ac.scan(seam.data(), seam.size(), [&](size_t k, uint32_t id) {
+                            if (k < tail && k + patterns[id].size() > tail) accept(base + k, id);
+                        });
+                    }
+                    std::sort(found.begin(), found.end(), byStart);
+                    hits[i] = std::move(found);
                 });
             } else {
-                ac.scan(text.data(), text.size(), [&](size_t start, uint32_t id) {
-                    const size_t end = start + patterns[id].size();
-                    if (tok::acceptSpan(kind, text, start, end, options.wholeWord, options.subword)) hits.push_back({start, end, id});
+                parallelFor(slices, threads, [&](size_t i) {
+                    const size_t s = bounds[i], e = bounds[i + 1];
+                    if (s == e) return;
+                    // Scan past the slice end far enough to finish any match that starts inside it.
+                    const size_t stop = std::min(text.size(), e + maxLen - 1);
+                    std::vector<Hit> found;
+                    ac.scan(text.data() + s, stop - s, [&](size_t k, uint32_t id) {
+                        const size_t start = s + k, end = start + patterns[id].size();
+                        if (start < e && tok::acceptSpan(kind, text, start, end, options.wholeWord, options.subword)) found.push_back({start, end, id});
+                    });
+                    std::sort(found.begin(), found.end(), byStart);
+                    hits[i] = std::move(found);
                 });
             }
         }
-        std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.start != b.start ? a.start < b.start : a.id < b.id; });
-        std::vector<Match> matches; matches.reserve(hits.size());
-        size_t line = 1, lineStart = 0, cursor = 0;
-        for (const auto& hit : hits) {
-            // Advance the line counter to the match start; hits are sorted, so this is one pass.
-            while (cursor < hit.start) {
-                const void* nl = std::memchr(text.data() + cursor, '\n', hit.start - cursor);
-                if (!nl) { cursor = hit.start; break; }
-                cursor = static_cast<const char*>(nl) - text.data() + 1; ++line; lineStart = cursor;
+        size_t total = 0; for (const auto& h : hits) total += h.size();
+        if (!total) return {};
+        // Line/column (\n lines, byte columns) and range-walk state at each slice start.
+        struct Start { size_t line = 1, lineStart = 0; RangeWalker walker; };
+        std::vector<Start> starts(slices);
+        if (slices > 1) {
+            struct Summary { size_t newlines = 0, lastNewline = std::string::npos; RangeWalker walk; };
+            std::vector<Summary> sums(slices);
+            parallelFor(slices - 1, threads, [&](size_t i) {
+                Summary sum;
+                for (size_t pos = bounds[i]; pos < bounds[i + 1];) {
+                    const void* nl = std::memchr(text.data() + pos, '\n', bounds[i + 1] - pos);
+                    if (!nl) break;
+                    pos = static_cast<const char*>(nl) - text.data(); sum.lastNewline = pos; ++sum.newlines; ++pos;
+                }
+                sum.walk.pos = bounds[i]; sum.walk.advanceTo(text, bounds[i + 1]);
+                sums[i] = sum;
+            });
+            for (size_t i = 1; i < slices; ++i) {
+                const auto& prev = starts[i - 1]; const auto& sum = sums[i - 1]; auto& cur = starts[i];
+                cur.line = prev.line + sum.newlines;
+                cur.lineStart = sum.lastNewline == std::string::npos ? prev.lineStart : sum.lastNewline + 1;
+                cur.walker.pos = bounds[i];
+                cur.walker.line = prev.walker.line + sum.walk.line;
+                cur.walker.character = sum.walk.line ? sum.walk.character : prev.walker.character + sum.walk.character;
+                cur.walker.valid = prev.walker.valid && sum.walk.valid;
             }
-            const auto& word = matcherWords[hit.id];
-            const size_t length = hit.end - hit.start;
-            Match m{file, hit.start, word, extractContext(text, hit.start, length, 30)};
-            m.line = line; m.column = hit.start - lineStart + 1;
-            m.text = text.substr(hit.start, length);
-            if (length != word.size()) m.length = length;
-            matches.push_back(std::move(m));
         }
-        annotateRanges(matches, text);
+        std::vector<std::vector<Match>> built(slices);
+        parallelFor(slices, threads, [&](size_t i) {
+            std::vector<Match> matches; matches.reserve(hits[i].size());
+            size_t line = starts[i].line, lineStart = starts[i].lineStart, cursor = bounds[i];
+            for (const auto& hit : hits[i]) {
+                // Advance the line counter to the match start; hits are sorted, so this is one pass.
+                while (cursor < hit.start) {
+                    const void* nl = std::memchr(text.data() + cursor, '\n', hit.start - cursor);
+                    if (!nl) { cursor = hit.start; break; }
+                    cursor = static_cast<const char*>(nl) - text.data() + 1; ++line; lineStart = cursor;
+                }
+                const auto& word = matcherWords[hit.id];
+                const size_t length = hit.end - hit.start;
+                Match m{file, hit.start, word, extractContext(text, hit.start, length, 30)};
+                m.line = line; m.column = hit.start - lineStart + 1;
+                m.text = text.substr(hit.start, length);
+                if (length != word.size()) m.length = length;
+                matches.push_back(std::move(m));
+            }
+            annotateRanges(matches, text, starts[i].walker);
+            built[i] = std::move(matches);
+        });
+        if (slices == 1) return std::move(built[0]);
+        std::vector<Match> matches; matches.reserve(total);
+        for (auto& part : built) std::move(part.begin(), part.end(), std::back_inserter(matches));
         return matches;
     }
 public:
@@ -212,6 +311,21 @@ public:
         std::atomic<size_t> next{0};
         std::atomic<bool> failed{false};
         std::exception_ptr failure; std::mutex failureMutex;
+        // Reads, fingerprints and (if changed) matches file i, using `threads` for one large file.
+        auto process = [&](size_t i, std::string& buffer, tok::Normalized& normalized, size_t threads) {
+            const auto& file = files[i];
+            auto cached = entries.find(file);
+            const auto readStart = std::chrono::system_clock::now();
+            slots[i].stat = readSnapshot(file, buffer, threads);
+            slots[i].trusted = trustedStat(slots[i].stat, readStart);
+            slots[i].read = true;
+            const uint64_t hash = fingerprintBytes(buffer.data(), buffer.size(), threads);
+            if (cached != entries.end() && cached->second.hash == hash) { slots[i].hit = true; return; }
+            slots[i].scanned = true; slots[i].bytes = buffer.size();
+            slots[i].entry = Entry{hash, matchBuffer(file, buffer, ac, kind, options, normalized, threads), slots[i].trusted};
+        };
+        std::vector<size_t> large;  // files above --slice-kb, split across all threads after the pool
+        std::mutex largeMutex;
         auto work = [&] {
             std::string buffer; tok::Normalized normalized;
             for (size_t i; !failed && (i = next.fetch_add(1)) < files.size();) {
@@ -224,14 +338,10 @@ public:
                     if (current.size > options.maxFileBytes) { slots[i].oversized = true; continue; }
                     if (cached != entries.end() && !options.verifyContent && cached->second.stat.valid() &&
                         cached->second.stat == current) { slots[i].hit = true; continue; }
-                    const auto readStart = std::chrono::system_clock::now();
-                    slots[i].stat = readSnapshot(file, buffer);
-                    slots[i].trusted = trustedStat(slots[i].stat, readStart);
-                    slots[i].read = true;
-                    const uint64_t hash = fingerprintBytes(buffer.data(), buffer.size());
-                    if (cached != entries.end() && cached->second.hash == hash) { slots[i].hit = true; continue; }
-                    slots[i].scanned = true; slots[i].bytes = buffer.size();
-                    slots[i].entry = Entry{hash, matchBuffer(file, buffer, ac, kind, options, normalized), slots[i].trusted};
+                    if (options.threads > 1 && current.size > options.sliceBytes) {
+                        std::lock_guard<std::mutex> lock(largeMutex); large.push_back(i); continue;
+                    }
+                    process(i, buffer, normalized, 1);
                 } catch (...) {
                     std::lock_guard<std::mutex> lock(failureMutex);
                     if (!failure) failure = std::current_exception();
@@ -246,6 +356,12 @@ public:
         work();
         for (auto& thread : pool) thread.join();
         if (failure) std::rethrow_exception(failure);
+        // One large file at a time, each on every thread: memory stays at one large file.
+        std::sort(large.begin(), large.end());
+        if (!large.empty()) {
+            std::string buffer; tok::Normalized normalized;
+            for (size_t i : large) process(i, buffer, normalized, options.threads);
+        }
         for (size_t i = 0; i < files.size(); ++i) {
             if (slots[i].oversized) { oversizedFiles.push_back(files[i]); entries.erase(files[i]); continue; }
             if (slots[i].read) { ++readFiles; readBytes += slots[i].stat.size; }

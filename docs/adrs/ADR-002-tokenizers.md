@@ -14,7 +14,7 @@ The owner wants the tokenizers built inside Scout as an engineering exercise. Of
 
 Add a tokenizer stage, selected with `--tokenizer bytes|unicode|ident` or `tokenizer "..."` in a profile. Default `bytes` keeps today's behaviour and code path exactly.
 
-A tokenizer maps a file buffer to a normalized byte string plus, for every normalized byte, the original byte span `[from, to)` of the character that produced it. Keywords are normalized the same way. The dense matcher runs on the normalized string, and a match `[s, e)` is reported at original bytes `[from[s], to[e-1])`. Output offsets, line/column, UTF-16 ranges and `text` therefore always describe original bytes; `keyword` stays the configured literal.
+A tokenizer maps a file buffer to a normalized byte string plus, for every normalized byte, the original byte span `[from, to)` of the character that produced it. Keywords are normalized the same way. The dense matcher runs on the normalized string, and a match `[s, e)` is reported at original bytes `[from[s], to[e-1])`. Output offsets, line/column, UTF-16 ranges and `text` therefore always describe original bytes; `keyword` stays the configured literal. Since SC-32 the map is stored as runs of same-width characters (16 bytes per run), not per byte.
 
 | Tokenizer | `--ignore-case` | Separators | `--whole-word` |
 | --- | --- | --- | --- |

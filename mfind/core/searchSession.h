@@ -138,7 +138,7 @@ class SearchSession {
             if (normalizes(kind, options.ignoreCase)) {
                 tok::normalize(kind, text, normalized);
                 ac.scan(normalized.text.data(), normalized.text.size(), [&](size_t start, uint32_t id) {
-                    const size_t s = normalized.from[start], e = normalized.to[start + patterns[id].size() - 1];
+                    const size_t s = normalized.from(start), e = normalized.to(start + patterns[id].size() - 1);
                     if (tok::acceptSpan(kind, text, s, e, options.wholeWord, options.subword)) hits.push_back({s, e, id});
                 });
             } else {
@@ -171,9 +171,11 @@ class SearchSession {
     }
 public:
     size_t matcherBuilds = 0;
+    std::vector<std::string> oversizedFiles;  // skipped this round for --max-file-mb, sorted
     size_t readFiles = 0, readBytes = 0, scannedFiles = 0, cacheHits = 0, scannedBytes = 0, retainedBytes = 0, evictedFiles = 0;
     std::vector<Match> scan(const Options& options, const std::vector<std::string>& words) try {
         readFiles = readBytes = scannedFiles = cacheHits = scannedBytes = 0;
+        oversizedFiles.clear();
         cachesafety::validateDestination(options.cache, {options.keywords, options.config});
         std::ostringstream identity;
         identity << std::quoted(std::filesystem::absolute(options.root).lexically_normal().string()) << ' ' << options.ignoreCase << options.wholeWord << ' ' << options.tokenizer << options.subword;
@@ -205,7 +207,7 @@ public:
         std::vector<Match> results;
         // One bounded pool of workers pulls files in order. Each worker reads a file once and
         // derives the fingerprint, matches and coordinates from that single buffer.
-        struct Slot { bool hit = false, scanned = false, read = false; size_t bytes = 0; FileStat stat{}; Entry entry; };
+        struct Slot { bool hit = false, scanned = false, read = false, oversized = false; size_t bytes = 0; FileStat stat{}; Entry entry; };
         std::vector<Slot> slots(files.size());
         std::atomic<size_t> next{0};
         std::atomic<bool> failed{false};
@@ -217,8 +219,11 @@ public:
                     const auto& file = files[i];
                     auto cached = entries.find(file);
                     // Stat pre-check: an unchanged file version is not read at all (unless --verify-content).
+                    const FileStat current = statFile(file);
+                    // Oversized files are never read: memory per worker stays bounded by --max-file-mb.
+                    if (current.size > options.maxFileBytes) { slots[i].oversized = true; continue; }
                     if (cached != entries.end() && !options.verifyContent && cached->second.stat.valid() &&
-                        cached->second.stat == statFile(file)) { slots[i].hit = true; continue; }
+                        cached->second.stat == current) { slots[i].hit = true; continue; }
                     slots[i].stat = readSnapshot(file, buffer);
                     slots[i].read = true;
                     const uint64_t hash = fingerprintBytes(buffer.data(), buffer.size());
@@ -240,6 +245,7 @@ public:
         for (auto& thread : pool) thread.join();
         if (failure) std::rethrow_exception(failure);
         for (size_t i = 0; i < files.size(); ++i) {
+            if (slots[i].oversized) { oversizedFiles.push_back(files[i]); entries.erase(files[i]); continue; }
             if (slots[i].read) { ++readFiles; readBytes += slots[i].stat.size; }
             if (slots[i].hit) { ++cacheHits; if (slots[i].read) entries[files[i]].stat = slots[i].stat; continue; }
             ++scannedFiles; scannedBytes += slots[i].bytes;

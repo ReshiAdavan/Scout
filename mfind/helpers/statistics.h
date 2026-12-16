@@ -37,7 +37,7 @@ inline void printStatistics(const std::vector<Match>& matches, const Options& op
         ++files[match.file]; ++keywords[id]; keywordFiles[id].insert(match.file);
     }
     std::cerr << "{\"statistics\":{\"occurrences\":" << matches.size() << ",\"matchingFiles\":" << files.size()
-              << ",\"readFiles\":" << session.readFiles << ",\"readBytes\":" << session.readBytes << ",\"scannedFiles\":" << session.scannedFiles << ",\"cacheHits\":" << session.cacheHits
+              << ",\"oversizedFiles\":" << session.oversizedFiles.size() << ",\"readFiles\":" << session.readFiles << ",\"readBytes\":" << session.readBytes << ",\"scannedFiles\":" << session.scannedFiles << ",\"cacheHits\":" << session.cacheHits
               << ",\"retainedIndexBytes\":" << session.retainedBytes << ",\"evictedFiles\":" << session.evictedFiles
               << ",\"scannedBytes\":" << session.scannedBytes << ",\"elapsedMs\":" << elapsedMs << ",\"files\":{";
     bool first = true;

@@ -55,6 +55,18 @@ with tempfile.TemporaryDirectory() as directory:
                 actual=sorted((m['file'],m['byteOffset'],m['keyword']) for m in result['matches'])
                 assert actual==sorted(selected),(name,mode,temperature)
                 report['runs'].append({'corpus':name,'mode':mode,'cache':temperature,'seconds':elapsed,'bytes':byte_count,'bytesPerSecond':byte_count/elapsed,'peakRssBytes':rss,'matches':len(actual),'stats':stats})
+    # Peak memory and time per tokenizer on one large identifier-heavy file (SC-32). Matches are
+    # sparse (one block in 1,000) so the numbers show tokenizer cost rather than result size.
+    tk=root/'tokenizers';(tk/'data').mkdir(parents=True);(tk/'keywords.txt').write_text('getUserName\nfoo\n')
+    filler='int set_item_count(void); /* bar */ char *itemLabel = "caf\u00e9";\n'*999
+    hit='int get_user_name(void); /* Foo */ char *getUserName = "caf\u00e9";\n'
+    (tk/'data'/'big.txt').write_text((filler+hit)*(160*args.scale))
+    report['tokenizers']=[]
+    for tokenizer in ['bytes','unicode','ident']:
+        result,stats,elapsed,rss=measured([binary,'data','--format','json','--stats','--ignore-case','--tokenizer',tokenizer],tk)
+        report['tokenizers'].append({'tokenizer':tokenizer,'bytes':(tk/'data'/'big.txt').stat().st_size,'seconds':elapsed,'peakRssBytes':rss,'matches':len(result['matches'])})
+    counts={r['tokenizer']:r['matches'] for r in report['tokenizers']}
+    assert counts['bytes']==counts['unicode']==160*args.scale*2 and counts['ident']==160*args.scale*3,counts
     watch=root/'watch';watch.mkdir();(watch/'data').mkdir();(watch/'keywords.txt').write_text('foo\n')
     target=watch/'data'/'a';target.write_text('foo')
     report['watch']=[]

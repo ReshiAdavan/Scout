@@ -1,5 +1,5 @@
 #pragma once
-#include "../core/matchIndex.h"
+#include "../core/match.h"
 #include "cli.h"
 #include <iomanip>
 #include <sstream>

@@ -3,6 +3,7 @@
 // UTF-16 ranges all come from this single buffer. See docs/changes/SC-26.md.
 #include "scanError.h"
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <fcntl.h>
 #include <stdexcept>
@@ -16,9 +17,54 @@ inline uint64_t fingerprintBytes(const char* data, size_t size) {
     return hash;
 }
 
+// Identity of a file version without reading it. ctime is included because a user can
+// restore mtime after an edit but cannot restore ctime.
+struct FileStat {
+    uint64_t device = 0, inode = 0, size = 0;
+    int64_t mtimeSec = 0, mtimeNsec = 0, ctimeSec = 0, ctimeNsec = 0;
+    bool operator==(const FileStat& o) const {
+        return device == o.device && inode == o.inode && size == o.size && mtimeSec == o.mtimeSec &&
+               mtimeNsec == o.mtimeNsec && ctimeSec == o.ctimeSec && ctimeNsec == o.ctimeNsec;
+    }
+    bool valid() const { return inode != 0 || size != 0 || mtimeSec != 0; }
+};
+
+inline FileStat fileStat(const struct stat& st) {
+    FileStat f;
+    f.device = uint64_t(st.st_dev); f.inode = uint64_t(st.st_ino); f.size = uint64_t(st.st_size);
+#ifdef __APPLE__
+    f.mtimeSec = st.st_mtimespec.tv_sec; f.mtimeNsec = st.st_mtimespec.tv_nsec;
+    f.ctimeSec = st.st_ctimespec.tv_sec; f.ctimeNsec = st.st_ctimespec.tv_nsec;
+#else
+    f.mtimeSec = st.st_mtim.tv_sec; f.mtimeNsec = st.st_mtim.tv_nsec;
+    f.ctimeSec = st.st_ctim.tv_sec; f.ctimeNsec = st.st_ctim.tv_nsec;
+#endif
+    return f;
+}
+
+// A stat taken around a read cannot vouch for the content if the file can still change within
+// the same timestamp tick (coarse clocks: HFS+ 1 s, FAT 2 s, older Linux kernels one jiffy).
+// Like git's "racily clean" index entries, such a stat is not stored; the file is hashed again
+// on the next round, and is trusted once its mtime is safely in the past.
+inline FileStat trustedStat(const FileStat& st, std::chrono::system_clock::time_point readStart) {
+    const int64_t start = std::chrono::duration_cast<std::chrono::nanoseconds>(readStart.time_since_epoch()).count();
+    const int64_t mtime = st.mtimeSec * 1000000000LL + st.mtimeNsec;
+    return mtime >= start - 2000000000LL ? FileStat{} : st;
+}
+
+// stat() without reading. Throws RetryScan if the file vanished.
+inline FileStat statFile(const std::string& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        if (errno == ENOENT) throw RetryScan("File disappeared during scan: " + path);
+        throw std::runtime_error("Cannot read: " + path);
+    }
+    return fileStat(st);
+}
+
 // Reads the whole file into `buffer` (reusing its capacity). Throws RetryScan if the
 // file disappears or its size/modification time changes while it is being read.
-inline void readSnapshot(const std::string& path, std::string& buffer) {
+inline FileStat readSnapshot(const std::string& path, std::string& buffer) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOENT) throw RetryScan("File disappeared during scan: " + path);
@@ -47,4 +93,5 @@ inline void readSnapshot(const std::string& path, std::string& buffer) {
         after.st_mtim.tv_nsec != before.st_mtim.tv_nsec
 #endif
         ) throw RetryScan("File changed during scan: " + path);
+    return fileStat(after);
 }

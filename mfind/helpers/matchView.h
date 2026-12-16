@@ -1,5 +1,5 @@
 #pragma once
-#include "../core/matchIndex.h"
+#include "../core/match.h"
 #include <map>
 inline std::vector<Match> selectMatches(std::vector<Match> matches, const std::string& mode,
                                        const std::vector<std::string>& keywords) {

@@ -53,14 +53,14 @@ with tempfile.TemporaryDirectory() as directory:
         result = run(root, *args)
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout)['matches'][0]['file'] == 'data/a'
-    assert (root / '.cache' / 'index').read_bytes().startswith(b'SCOUT3')
+    assert (root / '.cache' / 'index').read_bytes().startswith(b'SCOUT4')
     (root / 'data' / 'a').write_text('foo foo\n')
     result = run(root, 'data', '--cache', '.cache/index', '--format', 'json')
     assert result.returncode == 0 and len(json.loads(result.stdout)['matches']) == 2, result
     # A malformed Scout snapshot is a cache miss and is replaced.
-    (root / '.cache' / 'index').write_bytes(b'SCOUT3 garbage')
+    (root / '.cache' / 'index').write_bytes(b'SCOUT4 garbage')
     assert run(root, 'data', '--cache', '.cache/index').returncode == 0
-    assert (root / '.cache' / 'index').read_bytes().startswith(b'SCOUT3\n')
+    assert (root / '.cache' / 'index').read_bytes().startswith(b'SCOUT4\n')
     # A cache inside the searched root is created, then never searched.
     result = run(root, 'data', '--cache', 'data/scout.index', '--format', 'json')
     assert result.returncode == 0, result.stderr

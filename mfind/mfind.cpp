@@ -59,6 +59,7 @@ int main(int argc, char** argv) {
                 "  --cache FILE             reuse results across runs (Scout snapshot files only)\n"
                 "  --index-mb N             retained-result budget (default 64)\n"
                 "  --max-file-mb N          skip and report files larger than N MB (default 256)\n"
+                "  --slice-kb N             split files larger than N KB across threads (default 8192)\n"
                 "  --threads N              scanning threads (default 4)\n"
                 "\n"
                 "Examples\n"

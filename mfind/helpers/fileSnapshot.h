@@ -1,4 +1,5 @@
 #pragma once
+#include "../core/parallel.h"
 // One coherent read of a file. Hashing, matching, word checks, line numbers and
 // UTF-16 ranges all come from this single buffer. See docs/changes/SC-26.md.
 #include "scanError.h"
@@ -9,12 +10,6 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
-
-inline uint64_t fingerprintBytes(const char* data, size_t size) {
-    uint64_t hash = 14695981039346656037ULL;
-    for (size_t i = 0; i < size; ++i) { hash ^= static_cast<unsigned char>(data[i]); hash *= 1099511628211ULL; }
-    return hash;
-}
 
 // Identity of a file version without reading it. ctime is included because a user can
 // restore mtime after an edit but cannot restore ctime.
@@ -53,7 +48,7 @@ inline FileStat statFile(const std::string& path) {
 
 // Reads the whole file into `buffer` (reusing its capacity). Throws RetryScan if the
 // file disappears or its size/modification time changes while it is being read.
-inline FileStat readSnapshot(const std::string& path, std::string& buffer) {
+inline FileStat readSnapshot(const std::string& path, std::string& buffer, size_t threads = 1) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOENT) throw RetryScan("File disappeared during scan: " + path);
@@ -64,11 +59,31 @@ inline FileStat readSnapshot(const std::string& path, std::string& buffer) {
     if (::fstat(fd, &before) != 0) throw std::runtime_error("Cannot read: " + path);
     buffer.resize(static_cast<size_t>(before.st_size));
     size_t filled = 0;
+    // Large files: read 1 MiB blocks in parallel with pread. Any short read means the file
+    // changed under us, which the size/mtime check below would report anyway.
+    if (threads > 1 && buffer.size() > 4 * kFingerprintBlock) {
+        const size_t blocks = (buffer.size() + kFingerprintBlock - 1) / kFingerprintBlock;
+        parallelFor(blocks, threads, [&](size_t b) {
+            const size_t start = b * kFingerprintBlock, length = std::min(kFingerprintBlock, buffer.size() - start);
+            for (size_t done = 0; done < length;) {
+                const ssize_t n = ::pread(fd, &buffer[start + done], length - done, off_t(start + done));
+                if (n < 0) { if (errno == EINTR) continue; throw std::runtime_error("Read failed: " + path); }
+                if (n == 0) throw RetryScan("File changed during scan: " + path);
+                done += size_t(n);
+            }
+        });
+        filled = buffer.size();
+        if (::lseek(fd, off_t(filled), SEEK_SET) < 0) throw std::runtime_error("Read failed: " + path);
+    }
     for (;;) {
-        if (filled == buffer.size()) buffer.resize(buffer.size() + 65536);  // file grew, or size unknown
-        const ssize_t n = ::read(fd, &buffer[filled], buffer.size() - filled);
+        // At the expected size, probe for end of file on the stack: growing the buffer here would
+        // reallocate and copy the whole file just to read zero bytes.
+        char probe[4096];
+        const bool atSize = filled == buffer.size();
+        const ssize_t n = atSize ? ::read(fd, probe, sizeof probe) : ::read(fd, &buffer[filled], buffer.size() - filled);
         if (n < 0) { if (errno == EINTR) continue; throw std::runtime_error("Read failed: " + path); }
         if (n == 0) break;
+        if (atSize) buffer.append(probe, size_t(n));  // file grew, or size unknown (pipes, /proc)
         filled += static_cast<size_t>(n);
     }
     buffer.resize(filled);

@@ -67,6 +67,14 @@ with tempfile.TemporaryDirectory() as directory:
         report['tokenizers'].append({'tokenizer':tokenizer,'bytes':(tk/'data'/'big.txt').stat().st_size,'seconds':elapsed,'peakRssBytes':rss,'matches':len(result['matches'])})
     counts={r['tokenizer']:r['matches'] for r in report['tokenizers']}
     assert counts['bytes']==counts['unicode']==160*args.scale*2 and counts['ident']==160*args.scale*3,counts
+    # One large file, 1 thread vs 4: SC-33 splits it into slices (results must not change).
+    report['splitLargeFile']=[]
+    baseline=None
+    for threads in ['1','4']:
+        result,stats,elapsed,rss=measured([binary,'data','--format','json','--stats','--threads',threads,'--tokenizer','ident'],tk)
+        if baseline is None: baseline=result
+        assert result==baseline,threads
+        report['splitLargeFile'].append({'threads':int(threads),'tokenizer':'ident','seconds':elapsed,'peakRssBytes':rss})
     watch=root/'watch';watch.mkdir();(watch/'data').mkdir();(watch/'keywords.txt').write_text('foo\n')
     target=watch/'data'/'a';target.write_text('foo')
     report['watch']=[]

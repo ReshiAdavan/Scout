@@ -160,10 +160,13 @@ private:
     }
 };
 
-inline void normalizeUnicodeFold(const std::string& in, Normalized& out) {
-    out.clear(); out.text.reserve(in.size());
+// Normalizes in[begin, end). `begin` and `end` must be positions a walk from 0 visits
+// (character starts); offsets in `out` are offsets into the whole of `in`.
+inline void normalizeUnicodeFold(const std::string& in, Normalized& out, size_t begin = 0, size_t end = std::string::npos) {
+    end = std::min(end, in.size());
+    out.clear(); out.text.reserve(end - std::min(begin, end));
     std::string encoded;
-    for (size_t i = 0; i < in.size();) {
+    for (size_t i = begin; i < end;) {
         const unsigned char c = in[i];
         if (c < 0x80) { out.push(c >= 'A' && c <= 'Z' ? char(c + 32) : char(c), i, i + 1); ++i; continue; }
         uint32_t cp = 0;
@@ -175,18 +178,19 @@ inline void normalizeUnicodeFold(const std::string& in, Normalized& out) {
     }
 }
 
-inline void normalizeIdent(const std::string& in, Normalized& out) {
-    out.clear(); out.text.reserve(in.size());
-    for (size_t i = 0; i < in.size(); ++i) {
+inline void normalizeIdent(const std::string& in, Normalized& out, size_t begin = 0, size_t end = std::string::npos) {
+    end = std::min(end, in.size());
+    out.clear(); out.text.reserve(end - std::min(begin, end));
+    for (size_t i = begin; i < end; ++i) {
         if (joiningSeparator(in, i)) continue;
         const char c = in[i];
         out.push(isUpper(c) ? char(c + 32) : c, i, i + 1);
     }
 }
 
-inline void normalize(Kind kind, const std::string& in, Normalized& out) {
-    if (kind == Kind::Ident) normalizeIdent(in, out);
-    else normalizeUnicodeFold(in, out);
+inline void normalize(Kind kind, const std::string& in, Normalized& out, size_t begin = 0, size_t end = std::string::npos) {
+    if (kind == Kind::Ident) normalizeIdent(in, out, begin, end);
+    else normalizeUnicodeFold(in, out, begin, end);
 }
 
 inline std::string normalizeKeyword(Kind kind, const std::string& keyword) {

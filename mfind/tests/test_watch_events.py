@@ -138,6 +138,9 @@ with tempfile.TemporaryDirectory() as directory:
         wait_for(lambda: len(stats(root)) >= 1, 'first round', proc)
         (root / 'data' / 'f1.txt').write_text('foo\n')
         wait_for(lambda: any(e.get('file', '').endswith('f1.txt') for e in events(root)), 'change with cache in tree', proc)
+        # FSEvents may report one write in two batches (one extra cheap round); after that the
+        # cache writes Scout makes must not keep triggering rounds.
+        time.sleep(.5)
         rounds = len(stats(root)); time.sleep(.6)
         assert len(stats(root)) == rounds, stats(root)[rounds:]
     finally:

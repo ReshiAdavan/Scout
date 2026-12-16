@@ -3,6 +3,7 @@
 // UTF-16 ranges all come from this single buffer. See docs/changes/SC-26.md.
 #include "scanError.h"
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <fcntl.h>
 #include <stdexcept>
@@ -39,6 +40,16 @@ inline FileStat fileStat(const struct stat& st) {
     f.ctimeSec = st.st_ctim.tv_sec; f.ctimeNsec = st.st_ctim.tv_nsec;
 #endif
     return f;
+}
+
+// A stat taken around a read cannot vouch for the content if the file can still change within
+// the same timestamp tick (coarse clocks: HFS+ 1 s, FAT 2 s, older Linux kernels one jiffy).
+// Like git's "racily clean" index entries, such a stat is not stored; the file is hashed again
+// on the next round, and is trusted once its mtime is safely in the past.
+inline FileStat trustedStat(const FileStat& st, std::chrono::system_clock::time_point readStart) {
+    const int64_t start = std::chrono::duration_cast<std::chrono::nanoseconds>(readStart.time_since_epoch()).count();
+    const int64_t mtime = st.mtimeSec * 1000000000LL + st.mtimeNsec;
+    return mtime >= start - 2000000000LL ? FileStat{} : st;
 }
 
 // stat() without reading. Throws RetryScan if the file vanished.

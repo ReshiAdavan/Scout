@@ -6,12 +6,16 @@
 // means only changed files are read. When nothing changed, the round is skipped.
 // Lost or overflowed events, watcher failures and a periodic reconciliation all
 // fall back to a full round, so correctness never depends on event delivery.
+#include "ignoreRules.h"
+#include <algorithm>
 #include <atomic>
-#include <stdexcept>
 #include <chrono>
-#include <filesystem>
 #include <csignal>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <vector>
 
@@ -21,10 +25,13 @@
 #include <map>
 #include <poll.h>
 #include <sys/inotify.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 #elif defined(__APPLE__)
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
+#include <sys/mount.h>
+#include <sys/param.h>
 #endif
 
 namespace fswatch {
@@ -40,37 +47,84 @@ struct Target {
     bool operator!=(const Target& o) const { return !(*this == o); }
 };
 
-inline std::filesystem::path normalPath(const std::string& path) {
+// Absolute path with symlinks resolved where the path exists. FSEvents reports real paths
+// (/private/tmp, not /tmp), so roots must be compared in the same form.
+inline std::filesystem::path realPath(const std::string& path) {
     std::error_code error;
     auto absolute = std::filesystem::absolute(path, error);
-    return (error ? std::filesystem::path(path) : absolute).lexically_normal();
+    if (error) return std::filesystem::path(path).lexically_normal();
+    auto real = std::filesystem::weakly_canonical(absolute, error);
+    return (error ? absolute : real).lexically_normal();
 }
+
+// Network and FUSE filesystems accept a watch but report no changes made on other machines,
+// so "auto" polls there instead of trusting a watcher that looks healthy.
+inline bool remoteFilesystem(const std::string& path) {
+#if defined(__linux__)
+    struct statfs info{};
+    if (::statfs(path.c_str(), &info) != 0) return false;
+    switch (static_cast<unsigned long>(info.f_type)) {
+        case 0x6969UL:       // NFS
+        case 0x517BUL:       // SMB
+        case 0xFF534D42UL:   // CIFS
+        case 0xFE534D42UL:   // SMB2
+        case 0x65735546UL:   // FUSE (sshfs, rclone, ...)
+        case 0x01021997UL:   // 9p (WSL2 and VM shares)
+        case 0x00C36400UL:   // Ceph
+        case 0x5346414FUL:   // AFS
+        case 0x47504653UL:   // GPFS
+            return true;
+        default:
+            return false;
+    }
+#elif defined(__APPLE__)
+    struct statfs info{};
+    if (::statfs(path.c_str(), &info) != 0) return false;
+    const std::string type = info.f_fstypename;
+    return type == "nfs" || type == "smbfs" || type == "afpfs" || type == "webdav" || type.find("fuse") != std::string::npos;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+struct FileId { dev_t device; ino_t inode; };
 
 class Watcher {
 public:
+    enum class Start { Ok, Unavailable, Remote };
+
     Watcher() = default;
     Watcher(const Watcher&) = delete;
     Watcher& operator=(const Watcher&) = delete;
     ~Watcher() { stop(); }
 
-    // Returns false when no event backend is available; callers then poll.
-    bool start(const Target& target) {
+    Start start(const Target& target, bool allowRemote) {
         stop();
-        root = normalPath(target.root).string();
+        root = realPath(target.root).string();
         while (root.size() > 1 && root.back() == '/') root.pop_back();
-        files.clear(); ignored.clear();
-        for (const auto& file : target.files) if (!file.empty()) files.push_back(normalPath(file).string());
-        for (const auto& file : target.ignored) if (!file.empty()) ignored.push_back(normalPath(file).string());
+        if (!allowRemote && remoteFilesystem(root)) return Start::Remote;
+        files.clear(); ignored.clear(); ignoredIds.clear();
+        for (const auto& file : target.files) if (!file.empty()) files.push_back(realPath(file).string());
+        for (const auto& file : target.ignored) if (!file.empty()) ignored.push_back(realPath(file).string());
+        // stdout/stderr redirected to a file inside the tree must not trigger rounds either.
+        for (int fd : {STDOUT_FILENO, STDERR_FILENO}) {
+            struct stat st{};
+            if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) ignoredIds.push_back({st.st_dev, st.st_ino});
+        }
+        overrides = IgnoreRules();
+        overrides.loadFromFile((std::filesystem::path(root) / ".scoutignore").string());
+        restart = false;
 #if defined(__linux__)
         fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-        if (fd < 0) return false;
-        if (!addTree(root)) { stop(); return false; }
+        if (fd < 0) return Start::Unavailable;
+        if (!addTree(root, IgnoreRules())) { stop(); return Start::Unavailable; }
         for (const auto& file : files) {
             const auto path = std::filesystem::path(file);
-            if (!path.parent_path().empty()) addDirectory(path.parent_path(), false);  // best effort: periodic rounds still cover it
+            if (!path.parent_path().empty()) addDirectory(path.parent_path(), false, nullptr);  // best effort
         }
         active = true; changed = false;  // the round that follows a start covers everything before it
-        return true;
+        return Start::Ok;
 #elif defined(__APPLE__)
         std::vector<std::string> paths{root};
         for (const auto& file : files) paths.push_back(std::filesystem::path(file).parent_path().string());
@@ -83,15 +137,15 @@ public:
         stream = FSEventStreamCreate(nullptr, &Watcher::callback, &context, array, kFSEventStreamEventIdSinceNow, 0.03,
                                      kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagWatchRoot);
         CFRelease(array);
-        if (!stream) return false;
+        if (!stream) return Start::Unavailable;
         queue = dispatch_queue_create("scout.fsevents", DISPATCH_QUEUE_SERIAL);
         FSEventStreamSetDispatchQueue(stream, queue);
         changed = false;
-        if (!FSEventStreamStart(stream)) { stop(); return false; }
+        if (!FSEventStreamStart(stream)) { stop(); return Start::Unavailable; }
         active = true;
-        return true;
+        return Start::Ok;
 #else
-        return false;
+        return Start::Unavailable;
 #endif
     }
 
@@ -103,6 +157,10 @@ public:
 #endif
         return changed.exchange(false);
     }
+
+    // True when the watch set is stale (lost events, moved directories, ignore files changed);
+    // the gate then starts the watcher again, which re-walks the tree.
+    bool needsRestart() const { return restart; }
 
     bool isActive() const { return active; }
 
@@ -123,30 +181,48 @@ public:
         if (fd >= 0) { ::close(fd); fd = -1; }
         directories.clear();
 #elif defined(__APPLE__)
-        if (stream) { FSEventStreamStop(stream); FSEventStreamInvalidate(stream); FSEventStreamRelease(stream); stream = nullptr; }
+        if (stream) { FSEventStreamStop(stream); FSEventStreamInvalidate(stream); }
+        // Wait for a callback that is already running on the queue before the filter data it
+        // reads (root, files, ignored) can be replaced by the next start().
+        if (queue) dispatch_sync_f(queue, nullptr, [](void*) {});
+        if (stream) { FSEventStreamRelease(stream); stream = nullptr; }
         if (queue) { dispatch_release(queue); queue = nullptr; }
 #endif
         active = false;
         changed = true;
     }
 
-    // Whether a change at `path` (absolute, normalized) can affect a round.
+    // Whether a change at `path` (absolute, real) can affect a round.
     bool relevant(const std::string& path) const {
         for (const auto& skip : ignored)  // the cache file and its temporary siblings
             if (path == skip || path.compare(0, skip.size() + 5, skip + ".tmp.") == 0) return false;
         for (const auto& file : files) if (path == file) return true;
-        return path == root || (path.size() > root.size() && path.compare(0, root.size(), root) == 0 &&
-                                (root == "/" || path[root.size()] == '/'));
+        const bool inTree = path == root || (path.size() > root.size() && path.compare(0, root.size(), root) == 0 &&
+                                             (root == "/" || path[root.size()] == '/'));
+        if (!inTree) return false;
+        // Components Scout never searches.
+        for (const auto& part : std::filesystem::path(path.substr(root.size())))
+            if (part == ".git" || part == ".cache" || part == ".match_index") return false;
+        if (!ignoredIds.empty()) {
+            struct stat st{};
+            if (::lstat(path.c_str(), &st) == 0)
+                for (const auto& id : ignoredIds) if (id.device == st.st_dev && id.inode == st.st_ino) return false;
+        }
+        return true;
     }
 
 private:
-    std::atomic<bool> changed{true};
+    std::atomic<bool> changed{true}, restart{false};
     bool active = false;
     std::string root;
     std::vector<std::string> files, ignored;
+    std::vector<FileId> ignoredIds;
+    IgnoreRules overrides;
 
 #if defined(__linux__)
-    struct Directory { std::filesystem::path path; bool tree; };
+    // A watched directory: inside the tree (with the ignore rules in force there), or only the
+    // parent of a keyword/config file.
+    struct Directory { std::filesystem::path path; bool tree; std::shared_ptr<const IgnoreRules> rules; };
     int fd = -1;
     std::map<int, Directory> directories;
     // No IN_ATTRIB: reading a file can update its atime, so a round would trigger the next one.
@@ -154,23 +230,29 @@ private:
     static constexpr uint32_t kMask = IN_CREATE | IN_DELETE | IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO |
                                       IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR;
 
-    bool addDirectory(const std::filesystem::path& dir, bool tree) {
+    bool addDirectory(const std::filesystem::path& dir, bool tree, std::shared_ptr<const IgnoreRules> rules) {
         const int wd = inotify_add_watch(fd, dir.c_str(), kMask);
         if (wd < 0) return !tree || (errno != ENOSPC && errno != ENOMEM);  // out of watches: give up on events
         auto& entry = directories[wd];  // inotify reuses a wd when the same directory is added twice
-        entry.path = dir; entry.tree = entry.tree || tree;
+        entry.path = dir;
+        if (tree) { entry.tree = true; entry.rules = std::move(rules); }
         return true;
     }
 
-    // Watches every directory below `top` except .git (its churn is never searched).
-    bool addTree(const std::filesystem::path& top) {
-        if (!addDirectory(top, true)) return false;
+    // Watches the directories a search would visit: the same .gitignore/.scoutignore rules and
+    // skipped names as collectFiles, so ignored trees such as node_modules cost no watches.
+    bool addTree(const std::filesystem::path& dir, IgnoreRules rules) {
+        rules.loadFromFile((dir / ".gitignore").string());
+        auto shared = std::make_shared<const IgnoreRules>(rules);
+        if (!addDirectory(dir, true, shared)) return false;
         std::error_code error;
-        std::filesystem::recursive_directory_iterator it(top, std::filesystem::directory_options::skip_permission_denied, error), end;
-        for (; !error && it != end; it.increment(error)) {
-            if (!it->is_directory(error) || it->is_symlink(error)) continue;
-            if (it->path().filename() == ".git") { it.disable_recursion_pending(); continue; }
-            if (!addDirectory(it->path(), true)) return false;
+        for (std::filesystem::directory_iterator it(dir, std::filesystem::directory_options::skip_permission_denied, error), end;
+             !error && it != end; it.increment(error)) {
+            if (it->is_symlink(error) || !it->is_directory(error)) continue;
+            const auto name = it->path().filename().string();
+            if (name == ".git" || name == ".cache" || name == ".match_index") continue;
+            if (shared->shouldIgnore(it->path()) || overrides.shouldIgnore(it->path())) continue;
+            if (!addTree(it->path(), *shared)) return false;
         }
         return true;
     }
@@ -183,15 +265,26 @@ private:
             for (ssize_t offset = 0; offset < n;) {
                 const auto* event = reinterpret_cast<const struct inotify_event*>(buffer + offset);
                 offset += ssize_t(sizeof(struct inotify_event) + event->len);
-                if (event->mask & IN_Q_OVERFLOW) { changed = true; continue; }  // a full round reconciles everything
+                // Lost events may include a new directory that now has no watch: re-walk.
+                if (event->mask & IN_Q_OVERFLOW) { restart = true; changed = true; continue; }
                 auto found = directories.find(event->wd);
                 if (found == directories.end()) continue;
                 const Directory dir = found->second;
                 if (event->mask & IN_IGNORED) { directories.erase(found); if (dir.tree) changed = true; continue; }
-                const auto path = event->len ? dir.path / event->name : dir.path;
+                if (dir.tree && (event->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) && dir.path == root) { restart = true; changed = true; continue; }
+                if (!event->len) continue;
+                const auto path = dir.path / event->name;
+                const std::string name = event->name;
+                if (std::find(files.begin(), files.end(), path.string()) != files.end()) { changed = true; continue; }
+                if (!dir.tree) continue;
+                if (name == ".gitignore" || (name == ".scoutignore" && dir.path == root)) { restart = true; changed = true; continue; }
+                if (name == ".git" || name == ".cache" || name == ".match_index") continue;
+                if (dir.rules && (dir.rules->shouldIgnore(path) || overrides.shouldIgnore(path))) continue;
                 if (relevant(path.string())) changed = true;
-                if (dir.tree && (event->mask & IN_ISDIR) && (event->mask & (IN_CREATE | IN_MOVED_TO)) && event->len &&
-                    path.filename() != ".git" && !addTree(path)) { stop(); return; }
+                if (!(event->mask & IN_ISDIR)) continue;
+                // A directory moved away keeps watches under its old paths: re-walk to drop them.
+                if (event->mask & IN_MOVED_FROM) { restart = true; continue; }
+                if ((event->mask & (IN_CREATE | IN_MOVED_TO)) && !addTree(path, dir.rules ? *dir.rules : IgnoreRules())) { stop(); return; }
             }
         }
     }
@@ -202,8 +295,9 @@ private:
         auto* self = static_cast<Watcher*>(info);
         auto** list = static_cast<char**>(paths);
         for (size_t i = 0; i < count; ++i) {
+            if (flags[i] & kFSEventStreamEventFlagRootChanged) { self->restart = true; self->changed = true; return; }
             const FSEventStreamEventFlags lost = kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
-                                                 kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagRootChanged;
+                                                 kFSEventStreamEventFlagKernelDropped;
             if ((flags[i] & lost) || self->relevant(std::filesystem::path(list[i]).lexically_normal().string())) { self->changed = true; return; }
         }
     }
@@ -219,11 +313,12 @@ public:
         const bool targetChanged = target != watched;
         if (targetChanged) unavailable = false;
         if (unavailable) { pending = false; return true; }  // "auto" fell back to polling for this root
-        if (!watcher.isActive() || targetChanged) {
+        if (!watcher.isActive() || targetChanged || watcher.needsRestart()) {
             watched = target;
-            if (!watcher.start(target)) {
+            const auto started = watcher.start(target, backend == "events");
+            if (started != Watcher::Start::Ok) {
                 if (backend == "events") throw std::runtime_error("Filesystem events are not available here; use --watch-backend poll");
-                unavailable = true;
+                unavailable = true;  // includes network and FUSE filesystems
                 return true;
             }
             lastFull = now; pending = false;
@@ -235,19 +330,28 @@ public:
         return false;
     }
     // Sleeps until the next round is due: up to `ms`, but with events a relevant change wakes
-    // it early, after a short debounce so an editor's save burst becomes one round.
+    // it early, after a short debounce so an editor's save burst becomes one round. Rounds start
+    // at least min(ms, 100 ms) apart, so a process writing into the tree in a loop costs at most
+    // a few cheap rounds a second.
     void pause(size_t ms, const volatile std::sig_atomic_t& running) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        const auto began = std::chrono::steady_clock::now();
+        const auto deadline = began + std::chrono::milliseconds(ms);
+        const auto earliest = began + std::chrono::milliseconds(std::min<size_t>(ms, kMinGapMs));
         while (running) {
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
             if (left <= 0) return;
             const int slice = int(std::min<long long>(left, 50));  // keep honouring the stop flag
             if (watcher.isActive() && !pending) {
-                if (watcher.waitForChange(slice)) { std::this_thread::sleep_for(std::chrono::milliseconds(kDebounceMs)); return; }
+                if (watcher.waitForChange(slice)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(kDebounceMs));
+                    while (running && std::chrono::steady_clock::now() < earliest) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    return;
+                }
             } else std::this_thread::sleep_for(std::chrono::milliseconds(slice));
         }
     }
     static constexpr int kDebounceMs = 20;
+    static constexpr size_t kMinGapMs = 100;
 
     // The next call scans regardless of events (a round failed or the user asked to refresh).
     void requestScan() { pending = true; }

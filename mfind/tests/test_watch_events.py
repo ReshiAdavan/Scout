@@ -43,6 +43,13 @@ def make_tree(root):
     for i in range(20): (root / 'data' / f'f{i}.txt').write_text('nothing\n' * 50)
     (root / 'data' / 'a.txt').write_text('foo one\n')
     (root / 'keywords.txt').write_text('foo\n')
+    backdate(root / 'data')
+
+
+def backdate(top):
+    # Files written in the last 2 s are "racily clean": their stat is not trusted yet (SC-31).
+    old = time.time() - 60
+    for p in top.rglob('*'): os.utime(p, (old, old))
 
 
 for backend in ['poll', 'auto', 'events']:
@@ -129,6 +136,44 @@ with tempfile.TemporaryDirectory() as directory:
         assert len(stats(root)) == rounds, stats(root)[rounds:]
     finally:
         stop(proc, out, err)
+
+# Racily clean: a file modified within 2 s of being read is hashed again rather than trusted.
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory); (root / 'data').mkdir(); (root / 'keywords.txt').write_text('foo\n')
+    (root / 'data' / 'new.txt').write_text('foo\n')
+    args = [binary, 'data', '--cache', '.cache/index', '--stats', '--format', 'jsonl']
+    subprocess.run(args, cwd=root, capture_output=True, timeout=15)
+    fresh = json.loads(subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=15).stderr.splitlines()[-1])['statistics']
+    assert fresh['readFiles'] == 1 and fresh['cacheHits'] == 1, fresh
+    backdate(root / 'data')
+    subprocess.run(args, cwd=root, capture_output=True, timeout=15)  # stores the now-trusted stat
+    settled = json.loads(subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=15).stderr.splitlines()[-1])['statistics']
+    assert settled['readFiles'] == 0, settled
+
+# Ignored paths and Scout's own output inside the tree cause no rounds; changing .gitignore
+# re-arms the watcher so a directory that stops being ignored is searched and watched.
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory); make_tree(root)
+    (root / 'data' / '.gitignore').write_text('build/\n'); (root / 'data' / 'build').mkdir()
+    log = (root / 'data' / 'log.txt').open('w')
+    out = (root / 'events').open('w')
+    proc = subprocess.Popen([binary, 'data', '--watch', '--poll-ms', '50', '--format', 'jsonl', '--stats', '--watch-backend', 'events'],
+                            cwd=root, stdout=out, stderr=log, text=True)
+    proc.stderr_text = lambda: (root / 'data' / 'log.txt').read_text()
+    rounds = lambda: (root / 'data' / 'log.txt').read_text().count('"statistics"')
+    try:
+        wait_for(lambda: rounds() >= 1, 'first round', proc)
+        time.sleep(.3)
+        start = rounds()
+        for i in range(10): (root / 'data' / 'build' / f'o{i}.txt').write_text('foo\n'); time.sleep(.02)
+        time.sleep(.5)
+        assert rounds() == start, f'ignored writes or own --stats output caused {rounds() - start} rounds'
+        (root / 'data' / '.gitignore').write_text('')
+        wait_for(lambda: any(e.get('file', '').endswith('build/o3.txt') for e in events(root)), 'unignored directory searched', proc)
+        (root / 'data' / 'build' / 'late.txt').write_text('foo\n')
+        wait_for(lambda: any(e.get('file', '').endswith('build/late.txt') for e in events(root)), 'unignored directory watched', proc)
+    finally:
+        stop(proc, out, log)
 
 # Bad backend name is a usage error.
 bad = subprocess.run([binary, '--watch-backend', 'magic'], capture_output=True, text=True)

@@ -12,8 +12,14 @@ def wait_for(predicate, what, proc, timeout=8):
     raise AssertionError('timed out waiting for ' + what)
 
 
+def complete_lines(path):
+    # The watcher may be mid-write: ignore a last line without its newline.
+    text = path.read_text()
+    return text.splitlines() if text.endswith('\n') else text.splitlines()[:-1]
+
+
 def stats(root):
-    lines = (root / 'errors').read_text().splitlines()
+    lines = complete_lines(root / 'errors')
     return [json.loads(x)['statistics'] for x in lines if x.startswith('{"statistics"')]
 
 
@@ -27,7 +33,7 @@ def run_watch(root, backend, extra=()):
 
 def events(root):
     # Flatten {"event": ..., "match": {...}} so checks read e['file'], e['keyword'].
-    return [{'event': x['event'], **x['match']} for x in map(json.loads, (root / 'events').read_text().splitlines())]
+    return [{'event': x['event'], **x['match']} for x in map(json.loads, complete_lines(root / 'events'))]
 
 
 def stop(proc, out, err):

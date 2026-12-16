@@ -24,10 +24,16 @@ function commandFor(folder) {
   return { binary: cfg.get('path'), args };
 }
 
+// Auto-start only for folders set up for Scout: a profile, or a keyword file named in settings.
+// A bare keywords.txt is too common a name to start a recursive watcher on its own.
 function hasSearchSetup(folder) {
   const cfg = settings(folder);
-  const file = cfg.get('config') && cfg.get('profile') ? cfg.get('config') : cfg.get('keywords');
-  return fs.existsSync(path.resolve(folder.uri.fsPath, file));
+  const explicit = (key) => {
+    const value = cfg.inspect(key);
+    return value && (value.workspaceValue !== undefined || value.workspaceFolderValue !== undefined || value.globalValue !== undefined);
+  };
+  if (cfg.get('config') && cfg.get('profile')) return fs.existsSync(path.resolve(folder.uri.fsPath, cfg.get('config')));
+  return explicit('keywords') && fs.existsSync(path.resolve(folder.uri.fsPath, cfg.get('keywords')));
 }
 
 function publish(folder, store, files) {

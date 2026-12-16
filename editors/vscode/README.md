@@ -8,7 +8,7 @@ Shows Scout matches in the Problems panel and keeps them live while you edit. Th
 2. Add a `keywords.txt` to the folder, or set `scout.config` and `scout.profile` to use a profile.
 3. Install the extension: download `scout-vscode-<version>.vsix` from a release, then run **Extensions: Install from VSIX...**.
 
-Watching starts by itself when the keyword or config file exists (`scout.autoStart`). Use **Scout: Start Watching**, **Stop Watching**, **Restart** and **Show Output** from the command palette; the status bar shows the match count.
+Watching starts by itself when `scout.config` and `scout.profile` are set, or `scout.keywords` is set explicitly in settings, and the file exists (`scout.autoStart`); a bare `keywords.txt` alone does not start a watcher. Otherwise run **Scout: Start Watching**. mfind only watches directories a search visits, so gitignored trees such as `node_modules` use no file watches. Use **Scout: Start Watching**, **Stop Watching**, **Restart** and **Show Output** from the command palette; the status bar shows the match count.
 
 ## Settings
 

@@ -14,6 +14,7 @@ fs.writeFileSync(path.join(root, 'keywords.txt'), 'TODO\n');
 fs.writeFileSync(path.join(root, 'a.txt'), 'x TODO\n');
 
 const published = new Map(), commands = new Map(), log = [];
+const explicit = new Set();
 const config = { path: binary, root: '.', keywords: 'keywords.txt', config: '', profile: '', tokenizer: 'bytes', pollMs: 50,
                  severity: 'warning', extraArgs: [], autoStart: true };
 const uri = (p) => ({ fsPath: p, toString: () => 'file://' + p });
@@ -26,7 +27,7 @@ const vscode = {
   },
   workspace: {
     workspaceFolders: [{ uri: uri(root), name: 'tmp' }],
-    getConfiguration: () => ({ get: (k) => config[k] }),
+    getConfiguration: () => ({ get: (k) => config[k], inspect: (k) => (explicit.has(k) ? { workspaceValue: config[k] } : {}) }),
     onDidChangeConfiguration: () => ({ dispose() {} }),
     onDidChangeWorkspaceFolders: () => ({ dispose() {} }),
   },
@@ -43,7 +44,12 @@ const extension = require('../extension');
 (async () => {
   const context = { subscriptions: [] };
   try {
-    extension.activate(context);  // autoStart: keywords.txt exists
+    extension.activate(context);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.strictEqual(published.size, 0, 'a bare keywords.txt does not auto-start');
+    extension.deactivate();
+    explicit.add('keywords');
+    extension.activate(context);  // autoStart: scout.keywords set explicitly and the file exists
     const file = path.join(root, 'a.txt');
     const deadline = Date.now() + 8000;
     while (!(published.get(file) || []).length) {

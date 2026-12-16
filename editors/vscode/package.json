@@ -29,7 +29,7 @@
         "scout.pollMs": { "type": "number", "default": 1000, "minimum": 1, "description": "Longest wait between checks. Filesystem events start a round sooner." },
         "scout.severity": { "type": "string", "enum": ["error", "warning", "information", "hint"], "default": "information", "description": "Severity of Scout entries in the Problems panel." },
         "scout.extraArgs": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Extra mfind arguments, for example [\"--ignore-case\", \"--whole-word\"]." },
-        "scout.autoStart": { "type": "boolean", "default": true, "description": "Start watching when the folder has the keyword or config file." }
+        "scout.autoStart": { "type": "boolean", "default": true, "description": "Start watching when scout.config and scout.profile are set, or scout.keywords is set explicitly and the file exists. Otherwise run Scout: Start Watching." }
       }
     }
   }

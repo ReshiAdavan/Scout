@@ -12,7 +12,7 @@ install -m 755 scout-<version>-<platform>/mfind ~/.local/bin/mfind
 mfind --version
 ```
 
-On macOS, a downloaded binary may need `xattr -d com.apple.quarantine ~/.local/bin/mfind` once, since release binaries are not notarized. Or build from source (needs Clang and make): `make -C mfind install PREFIX=~/.local`. A first search with a profile:
+On macOS, a downloaded binary may need `xattr -d com.apple.quarantine ~/.local/bin/mfind` once, since release binaries are not notarized. Or build from source (needs Clang and make): `make -C mfind build && make -C mfind install PREFIX=~/.local`. A first search with a profile:
 
 ```sh
 printf 'version 1\nprofile todo\nroot "."\nkeyword "todo" "debt" "TODO"\nkeyword "fixme" "bug" "FIXME"\n' > scout.conf

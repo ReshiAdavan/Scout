@@ -39,7 +39,10 @@ test: run_tests mfind
 run_tests: $(TEST_SRCS) $(HEADERS) Makefile
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $(TEST_SRCS) $(LDLIBS) -o run_tests
 
-install: mfind
+# install copies the binary you built and never rebuilds it, so `make && sudo make install`
+# does not recompile as root (where git describe can fail and the version becomes "dev").
+install:
+	@test -x mfind || { echo "mfind is not built yet: run 'make build' first" >&2; exit 1; }
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 755 mfind $(DESTDIR)$(PREFIX)/bin/mfind
 

@@ -30,6 +30,7 @@
 #elif defined(__APPLE__)
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
+#include <map>
 #include <sys/mount.h>
 #include <sys/param.h>
 #endif
@@ -112,6 +113,9 @@ public:
             struct stat st{};
             if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) ignoredIds.push_back({st.st_dev, st.st_ino});
         }
+#if defined(__APPLE__)
+        ruleCache.clear();
+#endif
         overrides = IgnoreRules();
         overrides.loadFromFile((std::filesystem::path(root) / ".scoutignore").string());
         restart = false;
@@ -291,6 +295,34 @@ private:
 #elif defined(__APPLE__)
     FSEventStreamRef stream = nullptr;
     dispatch_queue_t queue = nullptr;
+    // Ignore rules in force in each directory, built on demand. Only the serial callback queue
+    // touches this; start() clears it after stop() has drained the queue.
+    std::map<std::string, std::shared_ptr<const IgnoreRules>> ruleCache;
+
+    std::shared_ptr<const IgnoreRules> rulesFor(const std::filesystem::path& dir) {
+        auto found = ruleCache.find(dir.string());
+        if (found != ruleCache.end()) return found->second;
+        IgnoreRules rules = dir.string() == root || dir == dir.parent_path() ? IgnoreRules() : *rulesFor(dir.parent_path());
+        rules.loadFromFile((dir / ".gitignore").string());
+        auto shared = std::make_shared<const IgnoreRules>(std::move(rules));
+        ruleCache[dir.string()] = shared;
+        return shared;
+    }
+
+    // Whether a path inside the tree is excluded the way collectFiles excludes it: some component
+    // is ignored by the rules of the directory that contains it.
+    bool ignoredInTree(const std::filesystem::path& path) {
+        std::filesystem::path current(root);
+        const auto relative = path.lexically_relative(root);
+        for (const auto& part : relative) {
+            if (part.empty() || part == ".") continue;
+            const auto next = current / part;
+            if (rulesFor(current)->shouldIgnore(next) || overrides.shouldIgnore(next)) return true;
+            current = next;
+        }
+        return false;
+    }
+
     static void callback(ConstFSEventStreamRef, void* info, size_t count, void* paths, const FSEventStreamEventFlags* flags, const FSEventStreamEventId*) {
         auto* self = static_cast<Watcher*>(info);
         auto** list = static_cast<char**>(paths);
@@ -298,7 +330,16 @@ private:
             if (flags[i] & kFSEventStreamEventFlagRootChanged) { self->restart = true; self->changed = true; return; }
             const FSEventStreamEventFlags lost = kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
                                                  kFSEventStreamEventFlagKernelDropped;
-            if ((flags[i] & lost) || self->relevant(std::filesystem::path(list[i]).lexically_normal().string())) { self->changed = true; return; }
+            if (flags[i] & lost) { self->changed = true; return; }
+            const auto path = std::filesystem::path(list[i]).lexically_normal();
+            const std::string text = path.string();
+            if (std::find(self->files.begin(), self->files.end(), text) != self->files.end()) { self->changed = true; return; }
+            const auto name = path.filename().string();
+            if (name == ".gitignore" || name == ".scoutignore") { self->ruleCache.clear(); self->restart = true; self->changed = true; return; }
+            if (!self->relevant(text)) continue;
+            if (self->ignoredInTree(path)) continue;
+            self->changed = true;
+            return;
         }
     }
 #endif

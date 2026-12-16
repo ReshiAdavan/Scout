@@ -306,7 +306,7 @@ public:
         std::vector<Match> results;
         // One bounded pool of workers pulls files in order. Each worker reads a file once and
         // derives the fingerprint, matches and coordinates from that single buffer.
-        struct Slot { bool hit = false, scanned = false, read = false, oversized = false; size_t bytes = 0; FileStat stat{}; Entry entry; };
+        struct Slot { bool hit = false, scanned = false, read = false, oversized = false; size_t bytes = 0; FileStat stat{}, trusted{}; Entry entry; };
         std::vector<Slot> slots(files.size());
         std::atomic<size_t> next{0};
         std::atomic<bool> failed{false};
@@ -315,12 +315,14 @@ public:
         auto process = [&](size_t i, std::string& buffer, tok::Normalized& normalized, size_t threads) {
             const auto& file = files[i];
             auto cached = entries.find(file);
+            const auto readStart = std::chrono::system_clock::now();
             slots[i].stat = readSnapshot(file, buffer, threads);
+            slots[i].trusted = trustedStat(slots[i].stat, readStart);
             slots[i].read = true;
             const uint64_t hash = fingerprintBytes(buffer.data(), buffer.size(), threads);
             if (cached != entries.end() && cached->second.hash == hash) { slots[i].hit = true; return; }
             slots[i].scanned = true; slots[i].bytes = buffer.size();
-            slots[i].entry = Entry{hash, matchBuffer(file, buffer, ac, kind, options, normalized, threads), slots[i].stat};
+            slots[i].entry = Entry{hash, matchBuffer(file, buffer, ac, kind, options, normalized, threads), slots[i].trusted};
         };
         std::vector<size_t> large;  // files above --slice-kb, split across all threads after the pool
         std::mutex largeMutex;
@@ -363,7 +365,7 @@ public:
         for (size_t i = 0; i < files.size(); ++i) {
             if (slots[i].oversized) { oversizedFiles.push_back(files[i]); entries.erase(files[i]); continue; }
             if (slots[i].read) { ++readFiles; readBytes += slots[i].stat.size; }
-            if (slots[i].hit) { ++cacheHits; if (slots[i].read) entries[files[i]].stat = slots[i].stat; continue; }
+            if (slots[i].hit) { ++cacheHits; if (slots[i].read) entries[files[i]].stat = slots[i].trusted; continue; }
             ++scannedFiles; scannedBytes += slots[i].bytes;
             entries[files[i]] = std::move(slots[i].entry);
         }

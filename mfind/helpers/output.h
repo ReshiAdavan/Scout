@@ -34,11 +34,18 @@ inline std::string csvString(const std::string& value) {
     for (char c : value) { out += c; if (c == '"') out += '"'; }
     return out + '"';
 }
+// 0-based line and UTF-16 character range for editors (LSP convention); null when the
+// file is not valid UTF-8 up to the match, since editor columns would be ambiguous.
+inline std::string rangeJson(const Match& m) {
+    if (!m.validUtf8) return "null";
+    return "{\"start\":{\"line\":" + std::to_string(m.startLine) + ",\"character\":" + std::to_string(m.startCharacter) +
+           "},\"end\":{\"line\":" + std::to_string(m.endLine) + ",\"character\":" + std::to_string(m.endCharacter) + "}}";
+}
 inline std::string matchJson(const Match& m) {
     return "{\"id\":" + jsonString(m.id.empty() ? m.keyword : m.id) + ",\"tag\":" + jsonString(m.tag) + ",\"file\":" + jsonString(m.file) + ",\"keyword\":" + jsonString(m.keyword) +
            ",\"byteOffset\":" + std::to_string(m.byteOffset) + ",\"line\":" + std::to_string(m.line) +
            ",\"column\":" + std::to_string(m.column) + ",\"text\":" + jsonString(m.text) +
-           ",\"context\":" + jsonString(m.context) + "}";
+           ",\"context\":" + jsonString(m.context) + ",\"range\":" + rangeJson(m) + "}";
 }
 inline std::string fileUri(const std::string& path) {
     std::ostringstream out; out << "file://";

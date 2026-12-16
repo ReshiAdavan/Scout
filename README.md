@@ -2,6 +2,27 @@
 
 A C++17 literal multi-keyword search CLI using Aho–Corasick, parallel scanning, content fingerprints and reusable per-file match indexes. Supports one-shot searches, watch deltas, named search profiles, structured exports and editor coordinates.
 
+## Install
+
+Download the archive for your platform from [Releases](https://github.com/ReshiAdavan/Scout/releases) (Linux x86_64, macOS arm64 and x86_64), check it against its `.sha256`, and put `mfind` on your `PATH`:
+
+```sh
+tar -xzf scout-<version>-<platform>.tar.gz
+install -m 755 scout-<version>-<platform>/mfind ~/.local/bin/mfind
+mfind --version
+```
+
+On macOS, a downloaded binary may need `xattr -d com.apple.quarantine ~/.local/bin/mfind` once, since release binaries are not notarized. Or build from source (needs Clang and make): `make -C mfind build && make -C mfind install PREFIX=~/.local`. A first search with a profile:
+
+```sh
+printf 'version 1\nprofile todo\nroot "."\nkeyword "todo" "debt" "TODO"\nkeyword "fixme" "bug" "FIXME"\n' > scout.conf
+mfind --config scout.conf --profile todo
+```
+
+The [VS Code extension](editors/vscode/README.md) shows live results in the Problems panel; its `.vsix` is attached to each release.
+
+Releases are cut by pushing a tag such as `v0.4.0`; the [release workflow](.github/workflows/release.yml) builds, tests, checks that `mfind --version` prints the tag, and publishes the archives and the extension.
+
 ## Build and test
 
 Requires a POSIX environment (tested locally on macOS), Clang with C++17, make, and Python 3 for integration tests/benchmarks.

@@ -338,6 +338,8 @@ inline int runBrowse(int argc, char** argv, Config active) {
                     auto matches = reloadAndRun(argc, argv, session, active, configError, initial,
                                                 [&](const std::string& message) { state.status = message; });
                     state.searched = session.scannedFiles + session.cacheHits;
+                    if (!session.oversizedFiles.empty())
+                        state.status = "skipped " + std::to_string(session.oversizedFiles.size()) + " file(s) over --max-file-mb";
                     state.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
                     update(state, std::move(matches), initial);
                     initial = false;

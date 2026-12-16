@@ -58,6 +58,7 @@ int main(int argc, char** argv) {
                 "  --verify-content         hash every file each round instead of trusting stat\n"
                 "  --cache FILE             reuse results across runs (Scout snapshot files only)\n"
                 "  --index-mb N             retained-result budget (default 64)\n"
+                "  --max-file-mb N          skip and report files larger than N MB (default 256)\n"
                 "  --threads N              scanning threads (default 4)\n"
                 "\n"
                 "Examples\n"
@@ -81,6 +82,7 @@ int main(int argc, char** argv) {
         std::string configError;
         bool firstRound = true;
         fswatch::Gate gate;
+        std::vector<std::string> reportedOversized;
         const auto pause = [&] { gate.pause(options.pollMs, running); };
         while (running) {
             // Between rounds, filesystem events decide whether anything needs to be read at all.
@@ -105,6 +107,16 @@ int main(int argc, char** argv) {
             }
             options = active.options;
             const auto& words = active.words;
+            // Skipped files are always reported (once per change in watch mode), never dropped silently.
+            if (session.oversizedFiles != reportedOversized) {
+                reportedOversized = session.oversizedFiles;
+                if (!reportedOversized.empty()) {
+                    std::cerr << "mfind: skipped " << reportedOversized.size() << " file(s) larger than --max-file-mb "
+                              << options.maxFileBytes / (1024 * 1024) << ':';
+                    for (const auto& file : reportedOversized) std::cerr << ' ' << file;
+                    std::cerr << '\n';
+                }
+            }
             if (options.watch) { printChanges(previous, matches, options); previous = matches; }
             else if (options.countOnly || options.filesOnly) pretty::printSummaryLines(matches, options);
             else if (options.format == "pretty") {

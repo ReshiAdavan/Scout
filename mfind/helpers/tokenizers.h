@@ -6,6 +6,7 @@
 // folding and boundary rules are implemented here.
 #include "unicode.h"
 #include "unicodeTables.h"
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -117,15 +118,50 @@ inline bool subwordEdge(const std::string& s, size_t pos) {
 
 // ---- Normalization -----------------------------------------------------------
 
+// Normalized text plus a map from each normalized byte back to the original span of
+// the character behind it. The map is stored as runs of characters that share an
+// encoded length on both sides and sit back to back in the original, so ASCII-heavy
+// text costs a few bytes per run instead of 8 bytes per input byte (SC-32).
 struct Normalized {
+    // 16 bytes: the original offset shares a word with both unit lengths (1..4 bytes, 3 bits each).
+    struct Run {
+        uint64_t norm, packed;
+        uint64_t orig() const { return packed >> 6; }
+        uint8_t normUnit() const { return uint8_t(packed & 7); }
+        uint8_t origUnit() const { return uint8_t((packed >> 3) & 7); }
+    };
     std::string text;
-    std::vector<uint32_t> from, to;  // original byte span of the character behind each normalized byte
-    void clear() { text.clear(); from.clear(); to.clear(); }
-    void push(char c, size_t a, size_t b) { text += c; from.push_back(static_cast<uint32_t>(a)); to.push_back(static_cast<uint32_t>(b)); }
+    std::vector<Run> runs;
+    void clear() { text.clear(); runs.clear(); }
+    // Appends one character: `bytes` (normalized encoding) standing for original bytes [a, b).
+    void push(const char* bytes, size_t length, size_t a, size_t b) {
+        const uint64_t normUnit = length, origUnit = b - a;
+        bool extends = false;
+        if (!runs.empty()) {
+            const Run& last = runs.back();
+            const uint64_t count = (text.size() - last.norm) / last.normUnit();
+            extends = last.normUnit() == normUnit && last.origUnit() == origUnit && last.orig() + count * origUnit == a;
+        }
+        if (!extends) runs.push_back({text.size(), (uint64_t(a) << 6) | (origUnit << 3) | normUnit});
+        text.append(bytes, length);
+    }
+    void push(char c, size_t a, size_t b) { push(&c, 1, a, b); }
+    // Original span [from, to) of the character behind normalized byte `k`.
+    size_t from(size_t k) const {
+        const Run& r = runFor(k);
+        return r.orig() + (k - r.norm) / r.normUnit() * r.origUnit();
+    }
+    size_t to(size_t k) const { return from(k) + runFor(k).origUnit(); }
+
+private:
+    const Run& runFor(size_t k) const {
+        auto it = std::upper_bound(runs.begin(), runs.end(), k, [](size_t value, const Run& r) { return value < r.norm; });
+        return *(it - 1);
+    }
 };
 
 inline void normalizeUnicodeFold(const std::string& in, Normalized& out) {
-    out.clear(); out.text.reserve(in.size()); out.from.reserve(in.size()); out.to.reserve(in.size());
+    out.clear(); out.text.reserve(in.size());
     std::string encoded;
     for (size_t i = 0; i < in.size();) {
         const unsigned char c = in[i];
@@ -134,13 +170,13 @@ inline void normalizeUnicodeFold(const std::string& in, Normalized& out) {
         const size_t n = decode(in, i, cp);
         if (!n) { out.push(char(c), i, i + 1); ++i; continue; }
         encoded.clear(); encode(simpleFold(cp), encoded);
-        for (char e : encoded) out.push(e, i, i + n);
+        out.push(encoded.data(), encoded.size(), i, i + n);
         i += n;
     }
 }
 
 inline void normalizeIdent(const std::string& in, Normalized& out) {
-    out.clear(); out.text.reserve(in.size()); out.from.reserve(in.size()); out.to.reserve(in.size());
+    out.clear(); out.text.reserve(in.size());
     for (size_t i = 0; i < in.size(); ++i) {
         if (joiningSeparator(in, i)) continue;
         const char c = in[i];
@@ -149,7 +185,6 @@ inline void normalizeIdent(const std::string& in, Normalized& out) {
 }
 
 inline void normalize(Kind kind, const std::string& in, Normalized& out) {
-    if (in.size() >= UINT32_MAX) throw std::runtime_error("File too large for the unicode/ident tokenizers (4 GiB limit)");
     if (kind == Kind::Ident) normalizeIdent(in, out);
     else normalizeUnicodeFold(in, out);
 }

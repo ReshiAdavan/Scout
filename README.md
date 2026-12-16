@@ -87,7 +87,7 @@ Nested `.gitignore` files apply within their directories. Root `.scoutignore` ad
 
 Warm searches skip files whose device, inode, size, mtime and ctime are unchanged; other files are read and fingerprinted (noncryptographic FNV-1a) and only rematched when the fingerprint changed. `--verify-content` fingerprints every file every round instead of trusting stat. `--watch` uses inotify (Linux) or FSEvents (macOS) to skip rounds when nothing changed, with a full round every 30 s and on lost events; `--watch-backend poll` turns this off and `events` makes a missing backend an error. See [SC-31](docs/changes/SC-31.md). Optional `--cache FILE` snapshots are versioned, query/root-specific and atomically replaced. Invalid or incompatible snapshots rebuild. Legacy caches are not reused.
 
-`--index-mb` bounds estimated retained match payload, **not total RSS**. Current results, per-file snapshots, containers and workers use additional memory. Evicted entries are rescanned; output is never truncated. Changed files are currently read into memory for coordinates. See [cache and watch design](docs/changes/SC-20.md).
+`--index-mb` bounds estimated retained match payload, **not total RSS**. Each worker holds one file being scanned: about 1x the file for `bytes`, and up to about 3x for `unicode` and `ident` (original, normalized copy and a run-length offset map). Files above `--max-file-mb` (default 256) are skipped and named on stderr and in `--stats`, never dropped silently. So peak memory is roughly threads × 3 × max-file-mb plus results. Evicted entries are rescanned; output is never truncated. See [SC-32](docs/changes/SC-32.md). See [cache and watch design](docs/changes/SC-20.md).
 
 ## Review series
 

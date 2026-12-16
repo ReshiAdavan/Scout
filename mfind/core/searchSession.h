@@ -207,11 +207,7 @@ public:
         std::vector<Match> results;
         // One bounded pool of workers pulls files in order. Each worker reads a file once and
         // derives the fingerprint, matches and coordinates from that single buffer.
-<<<<<<< HEAD
-        struct Slot { bool hit = false, scanned = false, read = false; size_t bytes = 0; FileStat stat{}, trusted{}; Entry entry; };
-=======
-        struct Slot { bool hit = false, scanned = false, read = false, oversized = false; size_t bytes = 0; FileStat stat{}; Entry entry; };
->>>>>>> cdb85fa (SC-32: Bound per-file memory for tokenized scans)
+        struct Slot { bool hit = false, scanned = false, read = false, oversized = false; size_t bytes = 0; FileStat stat{}, trusted{}; Entry entry; };
         std::vector<Slot> slots(files.size());
         std::atomic<size_t> next{0};
         std::atomic<bool> failed{false};
@@ -227,12 +223,8 @@ public:
                     // Oversized files are never read: memory per worker stays bounded by --max-file-mb.
                     if (current.size > options.maxFileBytes) { slots[i].oversized = true; continue; }
                     if (cached != entries.end() && !options.verifyContent && cached->second.stat.valid() &&
-<<<<<<< HEAD
-                        cached->second.stat == statFile(file)) { slots[i].hit = true; continue; }
-                    const auto readStart = std::chrono::system_clock::now();
-=======
                         cached->second.stat == current) { slots[i].hit = true; continue; }
->>>>>>> cdb85fa (SC-32: Bound per-file memory for tokenized scans)
+                    const auto readStart = std::chrono::system_clock::now();
                     slots[i].stat = readSnapshot(file, buffer);
                     slots[i].trusted = trustedStat(slots[i].stat, readStart);
                     slots[i].read = true;

@@ -1,0 +1,36 @@
+{
+  "name": "scout-search",
+  "displayName": "Scout",
+  "description": "Live multi-keyword search results from Scout (mfind) in the Problems panel.",
+  "version": "0.0.0",
+  "publisher": "reshiadavan",
+  "license": "UNLICENSED",
+  "repository": { "type": "git", "url": "https://github.com/ReshiAdavan/Scout" },
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Linters", "Other"],
+  "main": "./extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "commands": [
+      { "command": "scout.start", "title": "Scout: Start Watching" },
+      { "command": "scout.stop", "title": "Scout: Stop Watching" },
+      { "command": "scout.restart", "title": "Scout: Restart" },
+      { "command": "scout.showOutput", "title": "Scout: Show Output" }
+    ],
+    "configuration": {
+      "title": "Scout",
+      "properties": {
+        "scout.path": { "type": "string", "default": "mfind", "description": "Path to the mfind binary." },
+        "scout.root": { "type": "string", "default": ".", "description": "Directory to search, relative to the workspace folder." },
+        "scout.keywords": { "type": "string", "default": "keywords.txt", "description": "Keyword file, relative to the workspace folder. Ignored when a config and profile are set." },
+        "scout.config": { "type": "string", "default": "", "description": "Scout configuration file (used with scout.profile)." },
+        "scout.profile": { "type": "string", "default": "", "description": "Profile name in scout.config." },
+        "scout.tokenizer": { "type": "string", "enum": ["bytes", "unicode", "ident"], "default": "bytes", "description": "Tokenizer (see the Scout README)." },
+        "scout.pollMs": { "type": "number", "default": 1000, "minimum": 1, "description": "Longest wait between checks. Filesystem events start a round sooner." },
+        "scout.severity": { "type": "string", "enum": ["error", "warning", "information", "hint"], "default": "information", "description": "Severity of Scout entries in the Problems panel." },
+        "scout.extraArgs": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Extra mfind arguments, for example [\"--ignore-case\", \"--whole-word\"]." },
+        "scout.autoStart": { "type": "boolean", "default": true, "description": "Start watching when the folder has the keyword or config file." }
+      }
+    }
+  }
+}

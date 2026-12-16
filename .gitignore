@@ -38,3 +38,4 @@ mfind/mfind
 # Local test and cache artifacts
 mfind/run_tests
 .cache/
+mfind/.version

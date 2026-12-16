@@ -5,6 +5,10 @@
 #include "helpers/statistics.h"
 #include "helpers/watchOutput.h"
 #include "helpers/fsWatch.h"
+
+#ifndef SCOUT_VERSION
+#define SCOUT_VERSION "dev"  // set by the Makefile from the git tag
+#endif
 #include <csignal>
 #include <chrono>
 #include <thread>
@@ -72,7 +76,7 @@ int main(int argc, char** argv) {
                 "Exit codes: 0 matches, 1 no matches, 2 error; watch exits 0 on interrupt.\n";
             return 0;
         }
-        if (options.version) { std::cout << "Scout 0.3\n"; return 0; }
+        if (options.version) { std::cout << "Scout " << SCOUT_VERSION << '\n'; return 0; }
         std::signal(SIGINT, signalHandler); std::signal(SIGTERM, signalHandler);
         if (options.browse) { browse::stopFlag = &running; return browse::runBrowse(argc, argv, loadConfig(argc, argv, false)); }
         SearchSession session;

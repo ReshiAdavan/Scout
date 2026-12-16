@@ -17,6 +17,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and test
         run: make -C mfind test
+      - name: VS Code extension tests
+        run: |
+          node editors/vscode/test/locations.test.js mfind/mfind
+          node editors/vscode/test/activate.test.js mfind/mfind
       - name: Correctness-checked benchmark smoke run
         run: python3 bench/benchmark.py > benchmark-results.json
       - uses: actions/upload-artifact@v4

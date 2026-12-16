@@ -61,6 +61,9 @@ def backdate(top):
 for backend in ['poll', 'auto', 'events']:
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory); make_tree(root)
+        # fseventsd can hand out events for writes made just before the stream started with ids
+        # after it; let them drain so "idle" really means nothing changed since startup.
+        if sys.platform == 'darwin': time.sleep(1.5)
         proc, out, err = run_watch(root, backend)
         try:
             wait_for(lambda: len(stats(root)) >= 1, 'first round', proc)

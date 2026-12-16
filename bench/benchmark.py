@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Deterministic correctness-checked end-to-end benchmark (POSIX, Python 3)."""
-import argparse, json, os, pathlib, platform, select, signal, subprocess, tempfile, time
+import argparse, json, os, pathlib, platform, random, select, signal, subprocess, tempfile, time
 parser=argparse.ArgumentParser()
 parser.add_argument('--binary',default='mfind/mfind')
 parser.add_argument('--scale',type=int,default=1)
@@ -57,27 +57,34 @@ with tempfile.TemporaryDirectory() as directory:
                 report['runs'].append({'corpus':name,'mode':mode,'cache':temperature,'seconds':elapsed,'bytes':byte_count,'bytesPerSecond':byte_count/elapsed,'peakRssBytes':rss,'matches':len(actual),'stats':stats})
     watch=root/'watch';watch.mkdir();(watch/'data').mkdir();(watch/'keywords.txt').write_text('foo\n')
     target=watch/'data'/'a';target.write_text('foo')
-    proc=subprocess.Popen([binary,'data','--watch','--poll-ms','50','--format','jsonl'],cwd=watch,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-    buffer=b''
-    def next_event():
-        global buffer
-        deadline=time.monotonic()+10
-        while b'\n' not in buffer:
-            if time.monotonic()>deadline:raise RuntimeError('watch timed out')
-            if select.select([proc.stdout],[],[],.1)[0]:
-                chunk=os.read(proc.stdout.fileno(),65536)
-                if not chunk:raise RuntimeError('watch exited')
-                buffer+=chunk
-        line,buffer=buffer.split(b'\n',1);return json.loads(line)
-    try:
-        assert next_event()['event']=='added';latencies=[]
-        for i in range(6):
-            start=time.perf_counter()
-            if i%2==0:target.unlink();expected_event='removed'
-            else:target.write_text('foo');expected_event='added'
-            assert next_event()['event']==expected_event
-            latencies.append((time.perf_counter()-start)*1000)
-        report['watch']={'pollMs':50,'changeLatencyMs':latencies}
-    finally:
-        proc.send_signal(signal.SIGINT);proc.wait(timeout=5)
+    report['watch']=[]
+    jitter=random.Random(7)
+    for backend in ['poll','auto']:
+        target.write_text('foo')
+        proc=subprocess.Popen([binary,'data','--watch','--poll-ms','50','--format','jsonl','--watch-backend',backend],cwd=watch,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        buffer=b''
+        def next_event():
+            global buffer
+            deadline=time.monotonic()+10
+            while b'\n' not in buffer:
+                if time.monotonic()>deadline:raise RuntimeError('watch timed out')
+                if select.select([proc.stdout],[],[],.1)[0]:
+                    chunk=os.read(proc.stdout.fileno(),65536)
+                    if not chunk:raise RuntimeError('watch exited')
+                    buffer+=chunk
+            line,buffer=buffer.split(b'\n',1);return json.loads(line)
+        try:
+            assert next_event()['event']=='added';latencies=[]
+            for i in range(20):
+                time.sleep(.1+jitter.random()*.05)  # avoid phase-locking with the poll interval
+                start=time.perf_counter()
+                if i%2==0:target.unlink();expected_event='removed'
+                else:target.write_text('foo');expected_event='added'
+                assert next_event()['event']==expected_event
+                latencies.append((time.perf_counter()-start)*1000)
+            ordered=sorted(latencies)
+            report['watch'].append({'backend':backend,'pollMs':50,'changeLatencyMs':latencies,
+                                    'p50Ms':ordered[len(ordered)//2],'p95Ms':ordered[min(len(ordered)-1,int(len(ordered)*.95))]})
+        finally:
+            proc.send_signal(signal.SIGINT);proc.wait(timeout=5)
 print(json.dumps(report,indent=2))

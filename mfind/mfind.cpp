@@ -81,10 +81,7 @@ int main(int argc, char** argv) {
         std::string configError;
         bool firstRound = true;
         fswatch::Gate gate;
-        const auto pause = [&] {
-            for (size_t waited = 0; running && waited < options.pollMs; waited += 50)
-                std::this_thread::sleep_for(std::chrono::milliseconds(std::min<size_t>(50, options.pollMs - waited)));
-        };
+        const auto pause = [&] { gate.pause(options.pollMs, running); };
         while (running) {
             // Between rounds, filesystem events decide whether anything needs to be read at all.
             // The watcher starts before the first round so nothing written during it is missed.

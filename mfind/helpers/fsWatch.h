@@ -10,7 +10,9 @@
 #include <stdexcept>
 #include <chrono>
 #include <filesystem>
+#include <csignal>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__linux__)
@@ -103,6 +105,18 @@ public:
     }
 
     bool isActive() const { return active; }
+
+    // Blocks up to `ms` for a relevant change without consuming it. True if one is pending.
+    bool waitForChange(int ms) {
+        if (!active || changed) return true;
+#if defined(__linux__)
+        struct pollfd p{fd, POLLIN, 0};
+        if (::poll(&p, 1, ms) > 0) drain();
+#else
+        for (int waited = 0; waited < ms && !changed; waited += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+#endif
+        return !active || changed;
+    }
 
     void stop() {
 #if defined(__linux__)
@@ -220,6 +234,21 @@ public:
         if (now - lastFull >= std::chrono::seconds(30)) { lastFull = now; return true; }  // periodic reconciliation
         return false;
     }
+    // Sleeps until the next round is due: up to `ms`, but with events a relevant change wakes
+    // it early, after a short debounce so an editor's save burst becomes one round.
+    void pause(size_t ms, const volatile std::sig_atomic_t& running) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (running) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+            if (left <= 0) return;
+            const int slice = int(std::min<long long>(left, 50));  // keep honouring the stop flag
+            if (watcher.isActive() && !pending) {
+                if (watcher.waitForChange(slice)) { std::this_thread::sleep_for(std::chrono::milliseconds(kDebounceMs)); return; }
+            } else std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+        }
+    }
+    static constexpr int kDebounceMs = 20;
+
     // The next call scans regardless of events (a round failed or the user asked to refresh).
     void requestScan() { pending = true; }
     bool usingEvents() const { return watcher.isActive(); }

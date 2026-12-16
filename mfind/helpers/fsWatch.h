@@ -137,6 +137,9 @@ public:
             CFStringRef value = CFStringCreateWithCString(nullptr, path.c_str(), kCFStringEncodingUTF8);
             if (value) { CFArrayAppendValue(array, value); CFRelease(value); }
         }
+        // FSEvents can deliver events from just before the stream started; the first round
+        // covers those, so anything up to the current event id is ignored.
+        startId = FSEventsGetCurrentEventId();
         FSEventStreamContext context{0, this, nullptr, nullptr, nullptr};
         stream = FSEventStreamCreate(nullptr, &Watcher::callback, &context, array, kFSEventStreamEventIdSinceNow, 0.03,
                                      kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagWatchRoot);
@@ -323,14 +326,24 @@ private:
         return false;
     }
 
-    static void callback(ConstFSEventStreamRef, void* info, size_t count, void* paths, const FSEventStreamEventFlags* flags, const FSEventStreamEventId*) {
+    FSEventStreamEventId startId = 0;
+
+    static void callback(ConstFSEventStreamRef, void* info, size_t count, void* paths, const FSEventStreamEventFlags* flags, const FSEventStreamEventId* ids) {
         auto* self = static_cast<Watcher*>(info);
         auto** list = static_cast<char**>(paths);
+        // Item events that change content or names. Attribute-only events (inode metadata such as
+        // atime, xattrs, owner) are ignored, as IN_ATTRIB is on Linux: reading a file can cause them.
+        const FSEventStreamEventFlags itemFlags = kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved |
+                                                  kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemModified;
+        const FSEventStreamEventFlags anyItem = itemFlags | kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemXattrMod |
+                                                kFSEventStreamEventFlagItemChangeOwner | kFSEventStreamEventFlagItemFinderInfoMod;
         for (size_t i = 0; i < count; ++i) {
+            if (ids[i] <= self->startId) continue;
             if (flags[i] & kFSEventStreamEventFlagRootChanged) { self->restart = true; self->changed = true; return; }
             const FSEventStreamEventFlags lost = kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
                                                  kFSEventStreamEventFlagKernelDropped;
             if (flags[i] & lost) { self->changed = true; return; }
+            if ((flags[i] & anyItem) && !(flags[i] & itemFlags)) continue;
             const auto path = std::filesystem::path(list[i]).lexically_normal();
             const std::string text = path.string();
             if (std::find(self->files.begin(), self->files.end(), text) != self->files.end()) { self->changed = true; return; }

@@ -85,6 +85,7 @@ int main(int argc, char** argv) {
         // Strict on the first load: a bad configuration at startup is an error in every mode.
         Config active = loadConfig(argc, argv, false);
         options = active.options;
+        session.detail = SearchSession::Detail::forOptions(options);
         std::string configError;
         bool firstRound = true;
         fswatch::Gate gate;

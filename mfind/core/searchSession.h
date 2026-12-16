@@ -25,6 +25,7 @@
 #include <iterator>
 #include "../helpers/tokenizers.h"
 #include <cerrno>
+#include <csignal>
 #include <sstream>
 
 inline std::vector<std::string> loadKeywords(const std::string& path) {
@@ -39,15 +40,32 @@ inline std::vector<std::string> loadKeywords(const std::string& path) {
     if (file.bad()) throw std::runtime_error("Cannot read keywords: " + path);
     return words;
 }
+// Holds SIGINT and SIGTERM until the end of a scope, then re-raises one that arrived.
+struct DeferSignals {
+    static inline volatile std::sig_atomic_t pending = 0;
+    struct sigaction oldInt{}, oldTerm{};
+    DeferSignals() {
+        pending = 0;
+        struct sigaction hold{}; hold.sa_handler = [](int sig) { pending = sig; }; sigemptyset(&hold.sa_mask);
+        sigaction(SIGINT, &hold, &oldInt); sigaction(SIGTERM, &hold, &oldTerm);
+    }
+    ~DeferSignals() {
+        sigaction(SIGINT, &oldInt, nullptr); sigaction(SIGTERM, &oldTerm, nullptr);
+        if (pending) std::raise(pending);
+    }
+};
+
 class SearchSession {
     struct Entry { uint64_t hash; std::vector<Match> matches; FileStat stat{}; };
     std::map<std::string, Entry> entries;
     std::vector<std::string> keywords;
     bool ignoreCase = false, wholeWord = false;
     std::string signature;
+    // Sizes, not capacities, so the estimate is the same after a load.
+    static size_t matchBytes(const Match& m) { return sizeof(Match) + m.file.size() + m.keyword.size() + m.context.size() + m.text.size(); }
     static size_t entryBytes(const std::pair<const std::string, Entry>& entry) {
-        size_t bytes = sizeof(entry) + entry.first.capacity();
-        for (const auto& m : entry.second.matches) bytes += sizeof(Match) + m.file.capacity() + m.keyword.capacity() + m.context.capacity() + m.text.capacity();
+        size_t bytes = sizeof(entry) + entry.first.size();
+        for (const auto& m : entry.second.matches) bytes += matchBytes(m);
         return bytes;
     }
     void loadSnapshot(const std::string& path, const std::string& expected, size_t budget) {
@@ -70,13 +88,13 @@ class SearchSession {
                 if (m.endLine < m.startLine || (m.endLine == m.startLine && m.endCharacter < m.startCharacter)) return;
                 if (!m.line || !m.column || m.keyword.empty() || m.keyword.size() > 1048576 || m.context.size() > 1048576 || m.text.empty() || m.text.size() > 1048576 || m.byteOffset > std::numeric_limits<size_t>::max() - m.text.size()) return;
                 if (m.text.size() != m.keyword.size()) m.length = m.text.size();
-                total += sizeof(Match) + m.file.capacity() + m.keyword.capacity() + m.context.capacity() + m.text.capacity();
+                total += matchBytes(m);
                 if (total > budget) return;
                 entry.matches.push_back(std::move(m));
             }
             auto inserted = loaded.emplace(file, std::move(entry));
             if (!inserted.second) return;
-            total += sizeof(*inserted.first) + file.capacity(); if (total > budget) return;
+            total += sizeof(*inserted.first) + file.size(); if (total > budget) return;
         }
         input >> std::ws; if (!input.eof()) return;
         entries = std::move(loaded);
@@ -85,20 +103,22 @@ class SearchSession {
         if (path.empty()) return;
         auto parent = std::filesystem::path(path).parent_path();
         if (!parent.empty()) std::filesystem::create_directories(parent);
+        std::ostringstream out;
+        out << "SCOUT4\n" << std::quoted(signature) << '\n' << entries.size() << '\n';
+        for (const auto& entry : entries) {
+            const FileStat& st = entry.second.stat;
+            out << std::quoted(entry.first) << ' ' << entry.second.hash << ' ' << st.device << ' ' << st.inode << ' ' << st.size << ' '
+                << st.mtimeSec << ' ' << st.mtimeNsec << ' ' << st.ctimeSec << ' ' << st.ctimeNsec << ' ' << entry.second.matches.size() << '\n';
+            for (const auto& m : entry.second.matches) out << m.byteOffset << ' ' << m.line << ' ' << m.column << ' ' << std::quoted(m.keyword) << ' ' << std::quoted(m.context) << ' ' << std::quoted(m.text) << ' ' << m.startLine << ' ' << m.startCharacter << ' ' << m.endLine << ' ' << m.endCharacter << ' ' << m.validUtf8 << '\n';
+        }
+        const std::string data = out.str();
+        DeferSignals defer;
         std::string pattern = path + ".tmp.XXXXXX";
         std::vector<char> name(pattern.begin(), pattern.end()); name.push_back(0);
-        int fd = mkstemp(name.data()); if (fd < 0) throw std::runtime_error("Cannot create cache temporary file");
+        int fd = mkstemp(name.data());
         try {
-            std::ostringstream out;
-            out << "SCOUT4\n" << std::quoted(signature) << '\n' << entries.size() << '\n';
-            for (const auto& entry : entries) {
-                const FileStat& st = entry.second.stat;
-                out << std::quoted(entry.first) << ' ' << entry.second.hash << ' ' << st.device << ' ' << st.inode << ' ' << st.size << ' '
-                    << st.mtimeSec << ' ' << st.mtimeNsec << ' ' << st.ctimeSec << ' ' << st.ctimeNsec << ' ' << entry.second.matches.size() << '\n';
-                for (const auto& m : entry.second.matches) out << m.byteOffset << ' ' << m.line << ' ' << m.column << ' ' << std::quoted(m.keyword) << ' ' << std::quoted(m.context) << ' ' << std::quoted(m.text) << ' ' << m.startLine << ' ' << m.startCharacter << ' ' << m.endLine << ' ' << m.endCharacter << ' ' << m.validUtf8 << '\n';
-            }
+            if (fd < 0) throw std::runtime_error("Cannot create cache temporary file");
             // Write through the descriptor mkstemp opened; never reopen the path.
-            const std::string data = out.str();
             for (size_t written = 0; written < data.size();) {
                 const ssize_t n = ::write(fd, data.data() + written, data.size() - written);
                 if (n < 0) { if (errno == EINTR) continue; throw std::runtime_error("Cannot save cache snapshot"); }
@@ -109,7 +129,11 @@ class SearchSession {
             // Re-check just before replacing: the destination may have changed since the scan started.
             cachesafety::validateDestination(path, protectedFiles);
             std::filesystem::rename(name.data(), path);
-        } catch (...) { if (fd >= 0) ::close(fd); std::filesystem::remove(name.data()); throw; }
+        } catch (...) {
+            if (fd >= 0) ::close(fd);
+            std::error_code ignored; std::filesystem::remove(name.data(), ignored);
+            throw;
+        }
     }
     std::unique_ptr<AhoCorasick> matcher;
     std::vector<std::string> matcherWords;
@@ -362,11 +386,13 @@ public:
             std::string buffer; tok::Normalized normalized;
             for (size_t i : large) process(i, buffer, normalized, options.threads);
         }
+        std::set<std::string> rebuilt;
         for (size_t i = 0; i < files.size(); ++i) {
             if (slots[i].oversized) { oversizedFiles.push_back(files[i]); entries.erase(files[i]); continue; }
             if (slots[i].read) { ++readFiles; readBytes += slots[i].stat.size; }
             if (slots[i].hit) { ++cacheHits; if (slots[i].read) entries[files[i]].stat = slots[i].trusted; continue; }
             ++scannedFiles; scannedBytes += slots[i].bytes;
+            if (entries.count(files[i])) rebuilt.insert(files[i]);  // changed content, not a rescan after eviction
             entries[files[i]] = std::move(slots[i].entry);
         }
         for (const auto& entry : entries) results.insert(results.end(), entry.second.matches.begin(), entry.second.matches.end());
@@ -375,9 +401,17 @@ public:
         });
         retainedBytes = 0;
         for (const auto& entry : entries) retainedBytes += entryBytes(entry);
-        while (retainedBytes > options.indexBytes && !entries.empty()) {
-            retainedBytes -= entryBytes(*entries.begin()); entries.erase(entries.begin()); ++evictedFiles;
+        // Entries over the whole budget go first, then those whose content did not change.
+        for (auto it = entries.begin(); retainedBytes > options.indexBytes && it != entries.end();) {
+            const size_t bytes = entryBytes(*it);
+            if (bytes <= options.indexBytes) { ++it; continue; }
+            retainedBytes -= bytes; it = entries.erase(it); ++evictedFiles;
         }
+        for (bool fresh : {false, true})
+            for (auto it = entries.begin(); retainedBytes > options.indexBytes && it != entries.end();) {
+                if (rebuilt.count(it->first) != fresh) { ++it; continue; }
+                retainedBytes -= entryBytes(*it); it = entries.erase(it); ++evictedFiles;
+            }
         if (changedQuery || scannedFiles || previousEntries != entries.size()) saveSnapshot(options.cache, {options.keywords, options.config});
         return results;
     } catch (const std::filesystem::filesystem_error& error) {

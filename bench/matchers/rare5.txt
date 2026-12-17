@@ -1,0 +1,5 @@
+pthread_mutex_lock
+CFRunLoopRef
+dispatch_once
+kqueue
+sigaction

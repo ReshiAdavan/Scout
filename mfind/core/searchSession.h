@@ -1,6 +1,8 @@
 #pragma once
 #include "match.h"
 #include "ahoCorasick.h"
+#include "teddy.h"
+#include <cstdlib>
 #include "../helpers/scanError.h"
 #include "../helpers/ignoreRules.h"
 #include <filesystem>
@@ -136,6 +138,19 @@ class SearchSession {
         }
     }
     std::unique_ptr<AhoCorasick> matcher;
+    Teddy teddy;
+    static constexpr size_t kPrefilterKeywords = 16;
+    bool teddyReady = false;
+    mutable std::atomic<size_t> prefilterScans{0};
+    // Every (start, id) occurrence in data[0, size), from the prefilter when the keyword set has
+    // one, otherwise from the automaton. Order differs between the two; callers sort by start.
+    template <class Emit>
+    void scanText(const AhoCorasick& ac, const char* data, size_t size, Emit&& emit) const {
+        if (!teddyReady || &ac != matcher.get()) { ac.scan(data, size, emit); return; }
+        prefilterScans.fetch_add(1, std::memory_order_relaxed);
+        const size_t from = teddy.scan(data, size, emit);
+        if (from < size) ac.scan(data + from, size - from, [&](size_t start, uint32_t id) { return emit(from + start, id); });
+    }
     std::vector<std::string> matcherWords;
     bool matcherIgnoreCase = false;
     tok::Kind matcherKind = tok::Kind::Bytes;
@@ -151,6 +166,14 @@ class SearchSession {
             auto fresh = std::make_unique<AhoCorasick>(kind == tok::Kind::Bytes && caseInsensitive);
             for (const auto& word : words) fresh->addKeyword(normalized ? tok::normalizeKeyword(kind, word) : word);
             fresh->build();
+            // Sets of up to 16 keywords, none shorter than 3 bytes, also get the SIMD prefilter. Shorter
+            // keywords, and 25 or more common ones, flag too many offsets for it to beat the automaton
+            // (bench/matchers).
+            // SCOUT_MATCHER=dfa turns it off for benchmarks and differential tests.
+            const char* choice = std::getenv("SCOUT_MATCHER");
+            const auto& keywords = fresh->getKeywords();
+            const bool selective = keywords.size() <= kPrefilterKeywords && std::all_of(keywords.begin(), keywords.end(), [](const std::string& k) { return k.size() >= 3; });
+            teddyReady = selective && !(choice && std::string(choice) == "dfa") && teddy.build(keywords, kind == tok::Kind::Bytes && caseInsensitive);
             matcher = std::move(fresh); matcherWords = words; matcherIgnoreCase = caseInsensitive; matcherKind = kind; ++matcherBuilds;
         }
         return *matcher;
@@ -219,7 +242,7 @@ public:
                         const size_t s = parts[first.first].from(first.second), e = parts[last.first].to(last.second);
                         if (tok::acceptSpan(kind, text, s, e, options.wholeWord, options.subword)) found.push_back({s, e, id});
                     };
-                    ac.scan(part.text.data(), part.text.size(), [&](size_t k, uint32_t id) {
+                    scanText(ac, part.text.data(), part.text.size(), [&](size_t k, uint32_t id) {
                         accept(partStart[i] + k, id); return !(detail.firstOnly && !found.empty());
                     });
                     // Seam: matches that start near the end of this part and continue into later parts.
@@ -228,7 +251,7 @@ public:
                         std::string seam = part.text.substr(part.text.size() - tail);
                         for (size_t q = i + 1; q < slices && seam.size() < want; ++q) seam.append(parts[q].text, 0, want - seam.size());
                         const size_t base = partStart[i + 1] - tail;
-                        ac.scan(seam.data(), seam.size(), [&](size_t k, uint32_t id) {
+                        scanText(ac, seam.data(), seam.size(), [&](size_t k, uint32_t id) {
                             if (k < tail && k + patterns[id].size() > tail) accept(base + k, id);
                             return !(detail.firstOnly && !found.empty());
                         });
@@ -243,7 +266,7 @@ public:
                     // Scan past the slice end far enough to finish any match that starts inside it.
                     const size_t stop = std::min(text.size(), e + maxLen - 1);
                     std::vector<Hit> found;
-                    ac.scan(text.data() + s, stop - s, [&](size_t k, uint32_t id) {
+                    scanText(ac, text.data() + s, stop - s, [&](size_t k, uint32_t id) {
                         const size_t start = s + k, end = start + patterns[id].size();
                         if (start < e && tok::acceptSpan(kind, text, start, end, options.wholeWord, options.subword)) found.push_back({start, end, id});
                         return !(detail.firstOnly && !found.empty());
@@ -371,10 +394,13 @@ public:
     };
     Stream* stream = nullptr;
     size_t matcherBuilds = 0;
+    // Whether the last scan matched any buffer with the prefilter.
+    bool prefilterActive() const { return prefilterScans > 0; }
     std::vector<std::string> oversizedFiles;  // skipped this round for --max-file-mb, sorted
     size_t readFiles = 0, readBytes = 0, scannedFiles = 0, cacheHits = 0, scannedBytes = 0, retainedBytes = 0, evictedFiles = 0;
     std::vector<Match> scan(const Options& options, const std::vector<std::string>& words) try {
         if (detail.retain && detail.reduced()) throw std::logic_error("SearchSession: reduced match detail cannot be retained");
+        prefilterScans = 0;
         readFiles = readBytes = scannedFiles = cacheHits = scannedBytes = 0;
         oversizedFiles.clear();
         cachesafety::validateDestination(options.cache, {options.keywords, options.config});

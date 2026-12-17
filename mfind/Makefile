@@ -14,7 +14,7 @@ LDLIBS   += -framework CoreServices
 endif
 
 MFIND_SRCS := mfind.cpp helpers/ignoreRules.cpp
-TEST_SRCS  := tests/tests_main.cpp tests/test_ahoCorasick.cpp tests/test_tokenizers.cpp tests/test_search.cpp helpers/ignoreRules.cpp
+TEST_SRCS  := tests/tests_main.cpp tests/test_ahoCorasick.cpp tests/test_teddy.cpp tests/test_tokenizers.cpp tests/test_search.cpp helpers/ignoreRules.cpp
 
 .PHONY: all build test clean install uninstall FORCE
 

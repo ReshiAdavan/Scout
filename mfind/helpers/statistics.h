@@ -15,7 +15,7 @@ bool passesRequired(const Options& options, Has&& has) {
     return false;
 }
 
-inline std::vector<Match> queryFiles(const std::vector<Match>& matches, const Options& options,
+inline std::vector<Match> queryFiles(std::vector<Match> matches, const Options& options,
                                       const std::vector<std::string>& words) {
     std::set<std::string> known;
     if (options.rules.empty()) known.insert(words.begin(), words.end());
@@ -42,7 +42,7 @@ inline void printStatisticsTotals(const StatisticsTotals& totals, const SearchSe
     std::cerr << "{\"statistics\":{\"occurrences\":" << totals.occurrences << ",\"matchingFiles\":" << totals.files.size()
               << ",\"oversizedFiles\":" << session.oversizedFiles.size() << ",\"readFiles\":" << session.readFiles << ",\"readBytes\":" << session.readBytes << ",\"scannedFiles\":" << session.scannedFiles << ",\"cacheHits\":" << session.cacheHits
               << ",\"retainedIndexBytes\":" << session.retainedBytes << ",\"evictedFiles\":" << session.evictedFiles
-              << ",\"scannedBytes\":" << session.scannedBytes << ",\"elapsedMs\":" << elapsedMs << ",\"files\":{";
+              << ",\"scannedBytes\":" << session.scannedBytes << ",\"listedFiles\":" << session.listedFiles << ",\"elapsedMs\":" << elapsedMs << ",\"files\":{";
     bool first = true;
     for (const auto& file : totals.files) { if (!first) std::cerr << ','; first = false; std::cerr << jsonString(file.first) << ':' << file.second; }
     std::cerr << "},\"keywords\":{"; first = true;

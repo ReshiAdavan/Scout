@@ -1,4 +1,5 @@
 #pragma once
+#include <tuple>
 #include "../core/match.h"
 #include "cli.h"
 #include <iomanip>
@@ -47,6 +48,12 @@ inline std::string rangeJson(const Match& m) {
     if (!m.validUtf8) return "null";
     return "{\"start\":{\"line\":" + std::to_string(m.startLine) + ",\"character\":" + std::to_string(m.startCharacter) +
            "},\"end\":{\"line\":" + std::to_string(m.endLine) + ",\"character\":" + std::to_string(m.endCharacter) + "}}";
+}
+// Every field appendMatchJson writes. Watch diffs compare records by it, so a field added to the
+// exported record goes here too (tests/test_search.cpp checks each Match member).
+inline auto exportedFields(const Match& m) {
+    return std::tie(m.id, m.tag, m.file, m.keyword, m.byteOffset, m.line, m.column, m.text, m.context,
+                    m.validUtf8, m.startLine, m.startCharacter, m.endLine, m.endCharacter);
 }
 inline void appendMatchJson(std::string& out, const Match& m) {
     out += "{\"id\":"; appendJsonString(out, m.id.empty() ? m.keyword : m.id);

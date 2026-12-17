@@ -1,6 +1,7 @@
 #include "test_framework.h"
 #include "../core/searchSession.h"
 #include <filesystem>
+#include <functional>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -117,6 +118,25 @@ TEST(Session_ChoosesPrefilterBySetSize) {
     EXPECT_EQ(automatonOnly.scan(options, small).size(), size_t(4));
     EXPECT_TRUE(!automatonOnly.prefilterActive());
     ::unsetenv("SCOUT_MATCHER");
+}
+
+#include "../helpers/watchOutput.h"
+// Watch diffs skip files whose records are sameExport; any change to the exported JSON must count.
+// One mutation per Match member: a member added to the struct belongs in this list.
+TEST(Watch_SameExportCoversTheExportedRecord) {
+    Match base{"f.txt", 10, "foo", "...foo..."};
+    base.line = 2; base.column = 3; base.text = "foo"; base.startLine = 1; base.startCharacter = 2; base.endLine = 1; base.endCharacter = 5;
+    const std::vector<std::function<void(Match&)>> mutations = {
+        [](Match& m) { m.file = "g.txt"; }, [](Match& m) { m.byteOffset = 11; }, [](Match& m) { m.keyword = "bar"; },
+        [](Match& m) { m.context = "...x..."; }, [](Match& m) { m.line = 3; }, [](Match& m) { m.column = 4; },
+        [](Match& m) { m.text = "FOO"; }, [](Match& m) { m.id = "rule"; }, [](Match& m) { m.tag = "t"; },
+        [](Match& m) { m.startLine = 9; }, [](Match& m) { m.startCharacter = 9; }, [](Match& m) { m.endLine = 9; },
+        [](Match& m) { m.endCharacter = 9; }, [](Match& m) { m.validUtf8 = false; }, [](Match& m) { m.length = 7; }};
+    for (const auto& mutate : mutations) {
+        Match changed = base; mutate(changed);
+        if (matchJson(changed) != matchJson(base)) EXPECT_TRUE(!sameExport(changed, base));
+    }
+    EXPECT_TRUE(sameExport(base, base));
 }
 
 #include "../helpers/browse.h"

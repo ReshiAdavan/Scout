@@ -135,3 +135,37 @@ TEST(AhoCorasick_ScanStopsWhenEmitReturnsFalse) {
     ac.scan("xabxabxab", 9, [&](size_t, uint32_t) { ++all; });
     EXPECT_EQ(all, (size_t)6);
 }
+
+// The renumbered, premultiplied table (SC-41) reports exactly the naive occurrences, in end order.
+TEST(AhoCorasick_MatchesNaiveOnRandomSets) {
+    std::mt19937 rng(41);
+    const std::string alphabet = "abcAB_\xff";
+    for (int round = 0; round < 300; ++round) {
+        const bool ignoreCase = round % 2;
+        AhoCorasick ac(ignoreCase);
+        std::vector<std::string> words;
+        for (size_t i = 0, n = 1 + rng() % 200; i < n; ++i) {
+            std::string w; for (size_t j = 0, len = 1 + rng() % 6; j < len; ++j) w += alphabet[rng() % alphabet.size()];
+            words.push_back(w); ac.addKeyword(w);
+        }
+        ac.build();
+        std::string text; for (size_t j = 0, len = rng() % 400; j < len; ++j) text += alphabet[rng() % alphabet.size()];
+        const auto fold = [&](char c) { return ignoreCase && c >= 'A' && c <= 'Z' ? char(c + 32) : c; };
+        std::set<std::pair<size_t, uint32_t>> expected;
+        for (uint32_t id = 0; id < words.size(); ++id)
+            for (size_t s = 0; s + words[id].size() <= text.size(); ++s) {
+                bool eq = true;
+                for (size_t j = 0; j < words[id].size() && eq; ++j) eq = fold(text[s + j]) == fold(words[id][j]);
+                if (eq) expected.emplace(s, id);
+            }
+        std::vector<std::pair<size_t, uint32_t>> got;
+        size_t lastEnd = 0; bool ordered = true;
+        ac.scan(text.data(), text.size(), [&](size_t s, uint32_t id) {
+            const size_t end = s + words[id].size(); ordered = ordered && end >= lastEnd; lastEnd = end; got.emplace_back(s, id);
+        });
+        EXPECT_TRUE(ordered);
+        EXPECT_EQ(got.size(), expected.size());
+        const std::set<std::pair<size_t, uint32_t>> gotSet(got.begin(), got.end());
+        EXPECT_TRUE(gotSet == expected);
+    }
+}

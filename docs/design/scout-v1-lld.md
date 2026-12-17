@@ -38,6 +38,7 @@ Regular expressions, fuzzy matching or ranking; full Unicode case folding and wo
 | Inventory | Traversal | `helpers/ignoreRules.{h,cpp}` | Recursive walk with scoped `.gitignore` and `.scoutignore` |
 | Core | Matcher | `core/ahoCorasick.h` | Trie to dense DFA compile; `scan(data, size, emit)` |
 | Core | Prefilter | `core/teddy.h` | SIMD literal prefilter for up to 16 keywords of 3 bytes or more; hands costly buffers to the automaton |
+| Output | Streaming printer | `helpers/stream.h` | One-shot runs: orders, selects, labels and formats each file's hits as it finishes, in path order; per-file counts in dense arrays |
 | Core | Session | `core/searchSession.h` | Per-file cache, worker pool, large-file path, retention, snapshots |
 | Core | Parallel helpers | `core/parallel.h` | `parallelFor`, block-parallel FNV-1a fingerprint |
 | Core | Result type | `core/match.h` | `Match`, `matchLength`, `extractContext` |
@@ -120,11 +121,13 @@ SearchSession
 ### 3.3 Matcher tables (`core/ahoCorasick.h`)
 
 ```text
-trie        : vector<TrieNode{ map<u8, u32> children; vector<u32> terminal }>   // build input only
+trie        : vector<TrieNode{ vector<pair<u8, u32>> children; vector<u32> terminal }>   // build input only
 classOf     : array<u16, 256>     // byte -> class; class 0 = bytes used by no pattern
-delta       : vector<u32>          // states x classes, row-major; full DFA, no fail links at scan time
-outStart    : vector<u32>          // states + 1 offsets into outIds
-outIds      : vector<u32>          // pattern ids per state: own terminals, then inherited via fail link
+delta       : unique_ptr<u32[]>    // states x classes; each entry is the next state's row offset (rank x classes)
+startRow    : u32                  // row offset of the root
+firstOutputState, firstOutputRow : u32   // states at or past this rank (row) have outputs
+outStart    : vector<u32>          // output states + 1 offsets into outIds, indexed by rank - firstOutputState
+outIds      : vector<u32>          // pattern ids per output state: own terminals, then inherited via fail link
 keywords    : vector<string>       // pattern id -> pattern as scanned (normalized if the tokenizer normalizes)
 ```
 
@@ -373,52 +376,53 @@ Changed files above `--slice-kb` (8 MiB) are deferred when `--threads > 1`. Afte
 
 ### 7.1 Dense Aho-Corasick DFA (`core/ahoCorasick.h`)
 
-**Build.** Each distinct folded byte in a pattern gets a class and every other byte gets class 0, so ASCII case folding costs nothing at scan time. The table is capped at 64M entries (256 MiB). The cap does not cover `outIds`, which grows with the number of keywords that end at each state. A BFS copies each state's fail row, then overwrites its own children. A state's outputs are its own terminals followed by its fail state's, flattened into `outStart` and `outIds`.
+**Build.** Each distinct folded byte in a pattern gets a class and every other byte gets class 0, so ASCII case folding costs nothing at scan time. The table is capped at 64M entries (256 MiB). The cap does not cover `outIds`, which grows with the number of keywords that end at each state. Failure links and output flags are computed on the sparse trie. States are then renumbered: states without output first, then states with output, each group in BFS order, so that one compare against `firstOutputRow` tells whether a state has output. The table is filled once in BFS order, each row copied from its fail state's finished row and then overwritten with its own children. Entries hold the next state's row offset, not its number. A state's outputs are its own terminals followed by its fail state's, flattened into `outStart` and `outIds` for output states only.
 
 **Scan** (hot loop):
 
 ```cpp
-state = table[state * width + classOf[byte]];
-for (k = outStart[state]; k < outStart[state + 1]; ++k)
-    emit(i + 1 - keywords[outIds[k]].size(), outIds[k]);
+row = table[row + classOf[byte]];
+if (row >= firstOutputRow)                        // rare: one compare, no extra load otherwise
+    for (k = outStart[row / classes - firstOutputState]; ...; ++k)
+        emit(i + 1 - keywords[outIds[k]].size(), outIds[k]);
 ```
 
-One dependent table load per byte, no fail-link walk, no allocation. Matches arrive in end-offset order.
+One dependent table load and one add per byte, no fail-link walk, no allocation. Matches arrive in end-offset order; `emit` may return false to stop.
 
 **Prefilter** (`core/teddy.h`). For sets of up to 16 keywords, none shorter than 3 bytes, `SearchSession::scanText` runs a Teddy-style prefilter first. Nibble tables flag the buckets that may match at each offset, 16 or 32 bytes per shuffle (AVX2, SSSE3 or NEON, picked at run time; a scalar loop otherwise), and flagged offsets are confirmed by comparing whole patterns. Occurrences arrive in start order; every caller sorts by start. Confirming is budgeted against about 8 units per byte of automaton work: when it costs more, the prefilter returns the next candidate's offset and the automaton finishes the buffer from there, so the scan stays O(n + total keyword length + z). Larger sets, sets with a shorter keyword, and `SCOUT_MATCHER=dfa` use the automaton alone.
 
-Example `{ab, bc, abc}`: solid edges are trie edges, and dotted edges are the failure links `build()` folds into the table.
+Example `{ab, bc, abc}`: solid edges are trie edges, and dotted edges are the failure links `build()` folds into the table. Numbers are the renumbered states: 0 to 2 have no output, 3 to 5 do (`firstOutputState` = 3).
 
 ```mermaid
 flowchart LR
     s0(("0"))
     s1(("1<br/>a"))
-    s2(("2<br/>ab<br/>out: ab"))
-    s3(("3<br/>abc<br/>out: abc, bc"))
-    s4(("4<br/>b"))
-    s5(("5<br/>bc<br/>out: bc"))
+    s3(("3<br/>ab<br/>out: ab"))
+    s5(("5<br/>abc<br/>out: abc, bc"))
+    s2(("2<br/>b"))
+    s4(("4<br/>bc<br/>out: bc"))
     s0 -- a --> s1
-    s1 -- b --> s2
-    s2 -- c --> s3
-    s0 -- b --> s4
-    s4 -- c --> s5
+    s1 -- b --> s3
+    s3 -- c --> s5
+    s0 -- b --> s2
+    s2 -- c --> s4
     s1 -.-> s0
-    s2 -.-> s4
-    s3 -.-> s5
+    s3 -.-> s2
+    s5 -.-> s4
+    s2 -.-> s0
     s4 -.-> s0
-    s5 -.-> s0
 ```
 
-The dense table. State 3's outputs include `bc` through its failure link.
+The dense table, holding row offsets (state x 4 classes). State 5's outputs include `bc` through its failure link. Any entry of 12 or more (`firstOutputRow`) reaches a state with output.
 
 | state | class 0 (other) | `a` | `b` | `c` |
 |---|---|---|---|---|
-| 0 | 0 | 1 | 4 | 0 |
-| 1 (`a`) | 0 | 1 | 2 | 0 |
-| 2 (`ab`) | 0 | 1 | 4 | 3 |
-| 3 (`abc`) | 0 | 1 | 4 | 0 |
-| 4 (`b`) | 0 | 1 | 4 | 5 |
-| 5 (`bc`) | 0 | 1 | 4 | 0 |
+| 0 | 0 | 4 | 8 | 0 |
+| 1 (`a`) | 0 | 4 | 12 | 0 |
+| 2 (`b`) | 0 | 4 | 8 | 16 |
+| 3 (`ab`) | 0 | 4 | 8 | 20 |
+| 4 (`bc`) | 0 | 4 | 8 | 0 |
+| 5 (`abc`) | 0 | 4 | 8 | 0 |
 
 | | Cost |
 |---|---|

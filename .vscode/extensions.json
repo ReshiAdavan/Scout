@@ -1,0 +1,4 @@
+{
+  // Renders the Mermaid diagrams in docs/design/*.md in VS Code's Markdown preview (Ctrl+Shift+V).
+  "recommendations": ["bierner.markdown-mermaid"]
+}

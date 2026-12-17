@@ -2,6 +2,8 @@
 
 A C++17 literal multi-keyword search CLI using Aho–Corasick, parallel scanning, content fingerprints and reusable per-file match indexes. Supports one-shot searches, watch deltas, named search profiles, structured exports and editor coordinates.
 
+How Scout works (components, data flow, diagrams, invariants and limits) is described in the [v1 low-level design](docs/design/scout-v1-lld.md). To read it with diagrams in VS Code, open it and press `Ctrl+Shift+V` (`Cmd+Shift+V` on macOS) after installing the recommended Markdown Preview Mermaid Support extension.
+
 ## Install
 
 Download the archive for your platform from [Releases](https://github.com/ReshiAdavan/Scout/releases) (Linux x86_64, macOS arm64 and x86_64), check it against its `.sha256`, and put `mfind` on your `PATH`:

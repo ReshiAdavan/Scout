@@ -163,11 +163,14 @@ class SearchSession {
         threads = std::max<size_t>(1, threads);
         return (count + threads - 1) / threads * threads;
     }
-    // Matches one file. Above --slice-kb the work is split into slices on `threads` threads:
-    // normalization, scanning, line counting and UTF-16 ranges all run per slice, and the
-    // result is identical to a single-slice run (docs/changes/SC-33.md).
-    std::vector<Match> matchBuffer(const std::string& file, const std::string& text, const AhoCorasick& ac, tok::Kind kind,
-                                   const Options& options, tok::Normalized& normalized, size_t threads) const {
+public:
+    // Accepted matches of one file before they become Match objects: original byte span and
+    // keyword index. `bounds` are the slice limits (positions the range walk visits) and
+    // `hits[i]` holds the matches starting in slice i, sorted by (start, id).
+    struct Hit { size_t start, end; uint32_t id; };
+    struct FileHits { std::vector<size_t> bounds; std::vector<std::vector<Hit>> hits; size_t total = 0; };
+    FileHits findHits(const std::string& text, const AhoCorasick& ac, tok::Kind kind,
+                      const Options& options, tok::Normalized& normalized, size_t threads) const {
         const auto& patterns = ac.getKeywords();  // as scanned (normalized when the tokenizer normalizes)
         size_t maxLen = 0; for (const auto& p : patterns) maxLen = std::max(maxLen, p.size());
         const size_t slices = sliceCount(text.size(), options.sliceBytes, threads);
@@ -176,7 +179,6 @@ class SearchSession {
         std::vector<size_t> bounds(slices + 1, text.size());
         bounds[0] = 0;
         for (size_t i = 1; i < slices; ++i) bounds[i] = std::max(bounds[i - 1], rangeSync(text, text.size() / slices * i));
-        struct Hit { size_t start, end; uint32_t id; };
         std::vector<std::vector<Hit>> hits(slices);  // per slice, by original start
         const auto byStart = [](const Hit& a, const Hit& b) { return a.start != b.start ? a.start < b.start : a.id < b.id; };
         // -l needs one hit: scan slices in order, a batch of `threads` at a time, and stop after a batch with a hit.
@@ -252,6 +254,47 @@ class SearchSession {
             }
         }
         size_t total = 0; for (const auto& h : hits) total += h.size();
+        return FileHits{std::move(bounds), std::move(hits), total};
+    }
+    // Line, line start and range-walk state at each slice start: a parallel summary of every slice,
+    // then a serial prefix over the summaries.
+    struct SliceStart { size_t line = 1, lineStart = 0; RangeWalker walker; };
+    static std::vector<SliceStart> sliceStarts(const std::string& text, const std::vector<size_t>& bounds, size_t threads, bool ranges) {
+        const size_t slices = bounds.size() - 1;
+        std::vector<SliceStart> starts(slices);
+        if (slices < 2) return starts;
+        struct Summary { size_t newlines = 0, lastNewline = std::string::npos; RangeWalker walk; };
+        std::vector<Summary> sums(slices);
+        parallelFor(slices - 1, threads, [&](size_t i) {
+            Summary sum;
+            for (size_t pos = bounds[i]; pos < bounds[i + 1];) {
+                const void* nl = std::memchr(text.data() + pos, '\n', bounds[i + 1] - pos);
+                if (!nl) break;
+                pos = static_cast<const char*>(nl) - text.data(); sum.lastNewline = pos; ++sum.newlines; ++pos;
+            }
+            if (ranges) { sum.walk.pos = bounds[i]; sum.walk.advanceTo(text, bounds[i + 1]); }
+            sums[i] = sum;
+        });
+        for (size_t i = 1; i < slices; ++i) {
+            const auto& prev = starts[i - 1]; const auto& sum = sums[i - 1]; auto& cur = starts[i];
+            cur.line = prev.line + sum.newlines;
+            cur.lineStart = sum.lastNewline == std::string::npos ? prev.lineStart : sum.lastNewline + 1;
+            cur.walker.pos = bounds[i];
+            cur.walker.line = prev.walker.line + sum.walk.line;
+            cur.walker.character = sum.walk.line ? sum.walk.character : prev.walker.character + sum.walk.character;
+            cur.walker.valid = prev.walker.valid && sum.walk.valid;
+        }
+        return starts;
+    }
+private:
+    // Matches one file. Above --slice-kb the work is split into slices on `threads` threads:
+    // normalization, scanning, line counting and UTF-16 ranges all run per slice, and the
+    // result is identical to a single-slice run (docs/changes/SC-33.md).
+    std::vector<Match> matchBuffer(const std::string& file, const std::string& text, const AhoCorasick& ac, tok::Kind kind,
+                                   const Options& options, tok::Normalized& normalized, size_t threads) const {
+        auto found = findHits(text, ac, kind, options, normalized, threads);
+        const auto& bounds = found.bounds; const auto& hits = found.hits; const size_t total = found.total;
+        const size_t slices = hits.size();
         if (!total) return {};
         if (!detail.locations) {
             std::vector<Match> matches; matches.reserve(total);
@@ -262,32 +305,7 @@ class SearchSession {
             }
             return matches;
         }
-        // Line/column (\n lines, byte columns) and range-walk state at each slice start.
-        struct Start { size_t line = 1, lineStart = 0; RangeWalker walker; };
-        std::vector<Start> starts(slices);
-        if (slices > 1) {
-            struct Summary { size_t newlines = 0, lastNewline = std::string::npos; RangeWalker walk; };
-            std::vector<Summary> sums(slices);
-            parallelFor(slices - 1, threads, [&](size_t i) {
-                Summary sum;
-                for (size_t pos = bounds[i]; pos < bounds[i + 1];) {
-                    const void* nl = std::memchr(text.data() + pos, '\n', bounds[i + 1] - pos);
-                    if (!nl) break;
-                    pos = static_cast<const char*>(nl) - text.data(); sum.lastNewline = pos; ++sum.newlines; ++pos;
-                }
-                if (detail.ranges) { sum.walk.pos = bounds[i]; sum.walk.advanceTo(text, bounds[i + 1]); }
-                sums[i] = sum;
-            });
-            for (size_t i = 1; i < slices; ++i) {
-                const auto& prev = starts[i - 1]; const auto& sum = sums[i - 1]; auto& cur = starts[i];
-                cur.line = prev.line + sum.newlines;
-                cur.lineStart = sum.lastNewline == std::string::npos ? prev.lineStart : sum.lastNewline + 1;
-                cur.walker.pos = bounds[i];
-                cur.walker.line = prev.walker.line + sum.walk.line;
-                cur.walker.character = sum.walk.line ? sum.walk.character : prev.walker.character + sum.walk.character;
-                cur.walker.valid = prev.walker.valid && sum.walk.valid;
-            }
-        }
+        const auto starts = sliceStarts(text, bounds, threads, detail.ranges);
         std::vector<std::vector<Match>> built(slices);
         parallelFor(slices, threads, [&](size_t i) {
             std::vector<Match> matches; matches.reserve(hits[i].size());
@@ -337,6 +355,21 @@ public:
             return detail;
         }
     } detail;
+    // Optional consumer of raw per-file hits. When set, scan() builds no Match objects and
+    // returns nothing: each file index is reported at most once, from worker threads, in any order.
+    // file and skip only queue output; workers call drain, holding no lock, to write it. Workers call
+    // waitForRoom before taking a file. After a failure no later file is taken, abort is called, and
+    // scan() throws.
+    struct Stream {
+        virtual ~Stream() = default;
+        virtual void begin(const std::vector<std::string>& files) = 0;
+        virtual void file(size_t index, const std::string& text, FileHits&& hits, size_t threads) = 0;
+        virtual void skip(size_t index) = 0;
+        virtual void waitForRoom() = 0;
+        virtual void abort() = 0;
+        virtual void drain() = 0;
+    };
+    Stream* stream = nullptr;
     size_t matcherBuilds = 0;
     std::vector<std::string> oversizedFiles;  // skipped this round for --max-file-mb, sorted
     size_t readFiles = 0, readBytes = 0, scannedFiles = 0, cacheHits = 0, scannedBytes = 0, retainedBytes = 0, evictedFiles = 0;
@@ -391,37 +424,54 @@ public:
             const uint64_t hash = detail.retain ? fingerprintBytes(buffer.data(), buffer.size(), threads) : 0;
             if (cached != entries.end() && cached->second.hash == hash) { slots[i].hit = true; return; }
             slots[i].scanned = true; slots[i].bytes = buffer.size();
+            if (stream) { stream->file(i, buffer, findHits(buffer, ac, kind, options, normalized, threads), threads); return; }
             slots[i].entry = Entry{hash, matchBuffer(file, buffer, ac, kind, options, normalized, threads), slots[i].trusted};
         };
+        if (stream && detail.retain) throw std::logic_error("A streamed search cannot retain results");
+        if (stream) stream->begin(files);
         std::vector<size_t> large;  // files above --slice-kb, split across all threads after the pool
         std::mutex largeMutex;
+        std::string largeBuffer; tok::Normalized largeNormalized;
         auto work = [&] {
             std::string buffer; tok::Normalized normalized;
-            for (size_t i; !failed && (i = next.fetch_add(1)) < files.size();) {
+            for (;;) {
+                if (stream) stream->waitForRoom();
+                size_t i;
+                if (failed || (i = next.fetch_add(1)) >= files.size()) break;
                 try {
                     const auto& file = files[i];
                     auto cached = detail.retain ? entries.find(file) : entries.end();
                     // Stat pre-check: an unchanged file version is not read at all (unless --verify-content).
                     const FileStat current = statFile(file);
                     // Oversized files are never read: memory per worker stays bounded by --max-file-mb.
-                    if (current.size > options.maxFileBytes) { slots[i].oversized = true; continue; }
+                    if (current.size > options.maxFileBytes) { slots[i].oversized = true; if (stream) { stream->skip(i); stream->drain(); } continue; }
                     if (cached != entries.end() && !options.verifyContent && cached->second.stat.valid() &&
                         cached->second.stat == current) { slots[i].hit = true; continue; }
                     if (options.threads > 1 && current.size > options.sliceBytes) {
-                        std::lock_guard<std::mutex> lock(largeMutex); large.push_back(i); continue;
+                        {
+                            std::lock_guard<std::mutex> lock(largeMutex);
+                            // Streamed output is written in path order, so a large file is matched where it
+                            // stands instead of after the pool, one at a time, on every thread.
+                            if (!stream) { large.push_back(i); continue; }
+                            process(i, largeBuffer, largeNormalized, options.threads);
+                        }
+                        stream->drain();
+                        continue;
                     }
                     process(i, buffer, normalized, 1);
+                    if (stream) stream->drain();
                 } catch (...) {
                     std::lock_guard<std::mutex> lock(failureMutex);
                     if (!failure) failure = std::current_exception();
                     failed = true;
+                    if (stream) stream->abort();
                 }
             }
         };
         const size_t workers = std::max<size_t>(1, std::min(options.threads, files.size()));
         std::vector<std::thread> pool;
         try { for (size_t t = 1; t < workers; ++t) pool.emplace_back(work); }
-        catch (...) { failed = true; for (auto& thread : pool) thread.join(); throw; }
+        catch (...) { failed = true; if (stream) stream->abort(); for (auto& thread : pool) thread.join(); throw; }
         work();
         for (auto& thread : pool) thread.join();
         if (failure) std::rethrow_exception(failure);
@@ -437,6 +487,7 @@ public:
             if (slots[i].read) { ++readFiles; readBytes += slots[i].stat.size; }
             if (slots[i].hit) { ++cacheHits; if (slots[i].read) entries[files[i]].stat = slots[i].trusted; continue; }
             ++scannedFiles; scannedBytes += slots[i].bytes;
+            if (stream) continue;
             if (entries.count(files[i])) rebuilt.insert(files[i]);  // changed content, not a rescan after eviction
             entries[files[i]] = std::move(slots[i].entry);
         }

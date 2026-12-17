@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory() as directory:
     (data / 'bad.txt').write_bytes(b'foo \xff\xfe bar \xc3 foo\r\nab\x00aba')
     (data / 'big.txt').write_bytes(text(6000).encode())  # several 1 KB slices
     (data / 'empty.txt').write_bytes(b'')
+    (data / 'huge.txt').write_bytes(('foo bar ab ' * 120000).encode())  # over --max-file-mb 1
     keyword_sets = [
         ['foo', 'bar', 'foobar'],
         ['ab', 'aba', 'b', 'abab'],
@@ -41,7 +42,7 @@ with tempfile.TemporaryDirectory() as directory:
     ]
     cache = root / 'reference.cache'
     checked = 0
-    for case in range(160):
+    for case in range(200):
         words = rng.choice(keyword_sets)
         (root / 'keywords.txt').write_text('\n'.join(words) + '\n')
         args = ['data']
@@ -59,6 +60,8 @@ with tempfile.TemporaryDirectory() as directory:
         elif rng.random() < .2: args += ['--require-any', words[-1]]
         if rng.random() < .15: args.append('--stats')
         if rng.random() < .2: args += ['--extension', 'txt']
+        if rng.random() < .3: args += ['--max-file-mb', '1']
+        if rng.random() < .2: args += ['--color', 'always']
         args += ['--threads', rng.choice(['1', '3', '4']), '--slice-kb', rng.choice(['1', '8192'])]
         if cache.exists(): cache.unlink()
         reference = subprocess.run([binary, *args, '--cache', str(cache)], cwd=root, capture_output=True, timeout=30)
@@ -86,5 +89,12 @@ with tempfile.TemporaryDirectory() as directory:
     for threads in ('1', '3'):
         out = subprocess.run([binary, 'late', '-l', '--slice-kb', '1', '--threads', threads], cwd=root, capture_output=True, timeout=30).stdout.decode()
         assert out == 'late/hit.txt\n', (threads, out)
+    unknown = subprocess.run([binary, 'gold', '--format', 'json', '--require-all', 'nosuch'], cwd=root, capture_output=True, timeout=30)
+    assert unknown.returncode == 2 and unknown.stdout == b'', unknown
+    for fmt, empty in (('json', '{"matches":[]}\n'), ('csv', None)):
+        (root / 'keywords.txt').write_text('absent\n')
+        out = run('--format', fmt)
+        assert out == empty if empty else out.count('\n') == 1, (fmt, out)
+    (root / 'keywords.txt').write_text('foo\nbar\n')
     assert run('--format', 'editor') == 'gold/a.txt:1:1:foo\ngold/a.txt:1:5:bar\ngold/a.txt:2:1:foo\n', run('--format', 'editor')
 print(f'Fast-path differential tests passed ({checked} cases)')

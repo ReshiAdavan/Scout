@@ -26,17 +26,14 @@ struct Match {
 inline size_t matchLength(const Match& m) { return m.length ? m.length : m.keyword.size(); }
 
 // Up to contextSize bytes either side of a match, wrapped in "...".
+inline void appendContext(std::string& out, const std::string& text, size_t matchPos, size_t matchLength, size_t contextSize) {
+    out += "...";
+    if (text.empty() || matchPos >= text.size()) return;
+    const size_t from = matchPos >= contextSize ? matchPos - contextSize : 0;
+    const size_t to = std::min(text.size(), matchPos + matchLength + contextSize);
+    out.append(text, from, to - from).append("...");
+}
+
 inline std::string extractContext(const std::string& text, size_t matchPos, size_t matchLength, size_t contextSize) {
-    if (text.empty() || matchPos >= text.size()) return "...";
-
-    size_t start = (matchPos >= contextSize) ? (matchPos - contextSize) : 0;
-    size_t end = std::min(text.size(), matchPos + matchLength + contextSize);
-
-    if (start > end || end > text.size()) return "...";
-
-    std::string before = (start < matchPos) ? text.substr(start, matchPos - start) : "";
-    std::string match = text.substr(matchPos, std::min(matchLength, text.size() - matchPos));
-    std::string after = (matchPos + matchLength < end) ? text.substr(matchPos + matchLength, end - (matchPos + matchLength)) : "";
-
-    return "..." + before + match + after + "...";
+    std::string out; appendContext(out, text, matchPos, matchLength, contextSize); return out;
 }

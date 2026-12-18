@@ -6,6 +6,7 @@
 #include "../helpers/scanError.h"
 #include "../helpers/ignoreRules.h"
 #include <filesystem>
+#include <dirent.h>
 #include <fstream>
 #include <iomanip>
 #include "../helpers/cli.h"
@@ -20,6 +21,7 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <thread>
 #include "../helpers/fileSnapshot.h"
@@ -57,6 +59,12 @@ struct DeferSignals {
     }
 };
 
+// Order of one file's matches in every result: by offset, then keyword.
+inline void sortMatches(std::vector<Match>& matches) {
+    std::sort(matches.begin(), matches.end(), [](const Match& a, const Match& b) {
+        return a.byteOffset != b.byteOffset ? a.byteOffset < b.byteOffset : a.keyword < b.keyword;
+    });
+}
 class SearchSession {
     struct Entry { uint64_t hash; std::vector<Match> matches; FileStat stat{}; };
     std::map<std::string, Entry> entries;
@@ -99,6 +107,7 @@ class SearchSession {
             total += sizeof(*inserted.first) + file.size(); if (total > budget) return;
         }
         input >> std::ws; if (!input.eof()) return;
+        for (auto& entry : loaded) sortMatches(entry.second.matches);
         entries = std::move(loaded);
     }
     void saveSnapshot(const std::string& path, const std::vector<std::string>& protectedFiles) const {
@@ -137,6 +146,8 @@ class SearchSession {
             throw;
         }
     }
+    std::vector<std::string> onlyPaths, lastExtensions;
+    bool useOnly = false, complete = false;
     std::unique_ptr<AhoCorasick> matcher;
     Teddy teddy;
     static constexpr size_t kPrefilterKeywords = 16;
@@ -393,6 +404,27 @@ public:
         virtual void drain() = 0;
     };
     Stream* stream = nullptr;
+    // Limits the next scan to these files (spelled as collectFiles spells them), or not, when the
+    // previous round left a complete index for the same query. Set before every watch round, so a
+    // request never outlives a round that failed before scanning. Files that no longer
+    // exist, or are no longer regular files, are dropped from the index. Ignore rules are not
+    // re-checked: the caller (the watcher) only reports paths a search would visit.
+    void limitNextScanTo(std::optional<std::vector<std::string>> paths) { useOnly = paths.has_value(); onlyPaths = paths ? std::move(*paths) : std::vector<std::string>{}; }
+    static bool spelledAsListed(const std::string& path, std::map<std::string, std::set<std::string>>& names) {
+        const std::filesystem::path file(path);
+        const std::string directory = file.has_parent_path() ? file.parent_path().string() : ".";
+        auto found = names.find(directory);
+        if (found == names.end()) {
+            found = names.emplace(directory, std::set<std::string>{}).first;
+            if (DIR* dir = ::opendir(directory.c_str())) {
+                while (const dirent* entry = ::readdir(dir)) found->second.insert(entry->d_name);
+                ::closedir(dir);
+            }
+        }
+        return found->second.count(file.filename().string()) > 0;
+    }
+    size_t incrementalRounds = 0;
+    size_t listedFiles = 0;  // files this round considered: the whole tree, or only the changed ones
     size_t matcherBuilds = 0;
     // Whether the last scan matched any buffer with the prefilter.
     bool prefilterActive() const { return prefilterScans > 0; }
@@ -402,6 +434,9 @@ public:
         if (detail.retain && detail.reduced()) throw std::logic_error("SearchSession: reduced match detail cannot be retained");
         prefilterScans = 0;
         readFiles = readBytes = scannedFiles = cacheHits = scannedBytes = 0;
+        const bool wantOnly = useOnly; useOnly = false;
+        const bool wasComplete = complete; complete = false;  // stays false if this round throws
+        const std::vector<std::string> previousOversized = std::move(oversizedFiles);
         oversizedFiles.clear();
         cachesafety::validateDestination(options.cache, {options.keywords, options.config});
         std::ostringstream identity;
@@ -416,8 +451,38 @@ public:
         evictedFiles = 0;
         const tok::Kind kind = tok::parse(options.tokenizer);
         const AhoCorasick& ac = matcherFor(words, options.ignoreCase, kind);
-        IgnoreRules ignore; ignore.loadFromFile((std::filesystem::path(options.root) / ".scoutignore").string());
-        auto files = collectFiles(options.root, ignore);
+        bool incremental = wantOnly && wasComplete && !changedQuery && detail.retain && !options.verifyContent &&
+                           options.extensions == lastExtensions;
+        lastExtensions = options.extensions;
+        std::vector<std::string> files;
+        std::set<std::string> requested;
+        if (incremental) {
+            requested.insert(onlyPaths.begin(), onlyPaths.end());
+            std::map<std::string, std::set<std::string>> names;  // directory -> entries, read once per round
+            for (const auto& path : requested) {
+                struct stat st{};
+                if (::lstat(path.c_str(), &st) != 0) {
+                    if (errno == ENOENT || errno == ENOTDIR) continue;  // gone
+                    incremental = false; break;  // a full round reports the error
+                }
+                if (!S_ISREG(st.st_mode)) continue;
+                // Events name only the path written through; other hard links to the inode
+                // changed too, and only a full round finds them. On a case- or normalization-
+                // insensitive filesystem a renamed file's old spelling still resolves, so a path
+                // that is not spelled as its directory entry also needs a full round.
+                if (st.st_nlink > 1 || !spelledAsListed(path, names)) { incremental = false; break; }
+                files.push_back(path);
+            }
+        }
+        if (incremental) {
+            ++incrementalRounds;
+        } else {
+            files.clear(); requested.clear();
+            IgnoreRules ignore; ignore.loadFromFile((std::filesystem::path(options.root) / ".scoutignore").string());
+            files = collectFiles(options.root, ignore);
+        }
+        onlyPaths.clear();
+        listedFiles = incremental ? requested.size() : files.size();
         // Scout's own files are never search input, however they are spelled (symlink, hard link, ../).
         std::vector<cachesafety::FileId> ownFiles;
         for (const auto& own : {options.keywords, options.cache, options.config}) {
@@ -429,8 +494,15 @@ public:
                 for (const auto& own : ownFiles) if (own.device == id.device && own.inode == id.inode) return true;
             return !options.extensions.empty() && std::find(options.extensions.begin(), options.extensions.end(), std::filesystem::path(path).extension().string()) == options.extensions.end();
         }), files.end());
-        const std::set<std::string> live(files.begin(), files.end());
-        for (auto it = entries.begin(); it != entries.end();) { if (!live.count(it->first)) it = entries.erase(it); else ++it; }
+        if (incremental) {
+            // Only the listed files can have changed; filtered-out ones (Scout's own files, other
+            // extensions) are dropped like vanished ones.
+            const std::set<std::string> kept(files.begin(), files.end());
+            for (const auto& path : requested) if (!kept.count(path)) entries.erase(path);
+        } else {
+            const std::set<std::string> live(files.begin(), files.end());
+            for (auto it = entries.begin(); it != entries.end();) { if (!live.count(it->first)) it = entries.erase(it); else ++it; }
+        }
         std::vector<Match> results;
         // One bounded pool of workers pulls files in order. Each worker reads a file once and
         // derives the fingerprint, matches and coordinates from that single buffer.
@@ -515,6 +587,7 @@ public:
             ++scannedFiles; scannedBytes += slots[i].bytes;
             if (stream) continue;
             if (entries.count(files[i])) rebuilt.insert(files[i]);  // changed content, not a rescan after eviction
+            sortMatches(slots[i].entry.matches);
             entries[files[i]] = std::move(slots[i].entry);
         }
         if (detail.retain) for (const auto& entry : entries) results.insert(results.end(), entry.second.matches.begin(), entry.second.matches.end());
@@ -522,9 +595,8 @@ public:
             for (auto& entry : entries) std::move(entry.second.matches.begin(), entry.second.matches.end(), std::back_inserter(results));
             entries.clear();
         }
-        std::sort(results.begin(), results.end(), [](const Match& a, const Match& b) {
-            return std::tie(a.file, a.byteOffset, a.keyword) < std::tie(b.file, b.byteOffset, b.keyword);
-        });
+        // Entries iterate in path order and each keeps its matches sorted, so the concatenation is
+        // already ordered by (file, offset, keyword); no global sort is needed (SC-42).
         retainedBytes = 0;
         for (const auto& entry : entries) retainedBytes += entryBytes(entry);
         // Entries over the whole budget go first, then those whose content did not change.
@@ -538,7 +610,14 @@ public:
                 if (rebuilt.count(it->first) != fresh) { ++it; continue; }
                 retainedBytes -= entryBytes(*it); it = entries.erase(it); ++evictedFiles;
             }
+        if (incremental) {  // files not looked at this round keep their earlier --max-file-mb status
+            const std::set<std::string> now(oversizedFiles.begin(), oversizedFiles.end());
+            for (const auto& file : previousOversized) if (!requested.count(file) && !now.count(file)) oversizedFiles.push_back(file);
+            std::sort(oversizedFiles.begin(), oversizedFiles.end());
+        }
         if (changedQuery || scannedFiles || previousEntries != entries.size()) saveSnapshot(options.cache, {options.keywords, options.config});
+        // The index now describes every file a full walk would find, unless results were evicted.
+        complete = detail.retain && evictedFiles == 0;
         return results;
     } catch (const std::filesystem::filesystem_error& error) {
         if (error.code() == std::errc::no_such_file_or_directory) throw RetryScan(error.what());

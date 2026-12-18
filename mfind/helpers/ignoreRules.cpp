@@ -8,6 +8,13 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 
+// Joins like std::filesystem::path::operator/ for a relative child name.
+std::string joinPath(const std::string& dir, const std::string& name) {
+    std::string path = dir;
+    if (!path.empty() && path.back() != '/') path += '/';
+    return path += name;
+}
+
 namespace {
 std::string globRegex(const std::string& glob) {
     std::string result;
@@ -36,16 +43,10 @@ std::string globRegex(const std::string& glob) {
     }
     return result;
 }
-// Joins like std::filesystem::path::operator/ for a relative child name.
-std::string join(const std::string& dir, const char* name) {
-    std::string path = dir;
-    if (!path.empty() && path.back() != '/') path += '/';
-    return path += name;
-}
 // Hands ignore rules absolute paths, so matching never asks for the working directory.
 void walk(const std::string& dir, const std::filesystem::path& absoluteDir, IgnoreRules rules,
           const IgnoreRules& overrides, std::vector<std::string>& files) {
-    rules.loadFromFile(join(dir, ".gitignore"));
+    rules.loadFromFile(joinPath(dir, ".gitignore"));
     std::vector<std::pair<std::string, bool>> children;  // name, is directory
     {
         DIR* stream = ::opendir(dir.c_str());
@@ -71,8 +72,8 @@ void walk(const std::string& dir, const std::filesystem::path& absoluteDir, Igno
             const auto absolute = absoluteDir / child.first;
             if (rules.shouldIgnore(absolute, child.second) || overrides.shouldIgnore(absolute, child.second)) continue;
         }
-        if (child.second) walk(join(dir, child.first.c_str()), absoluteDir / child.first, rules, overrides, files);
-        else files.push_back(join(dir, child.first.c_str()));
+        if (child.second) walk(joinPath(dir, child.first), absoluteDir / child.first, rules, overrides, files);
+        else files.push_back(joinPath(dir, child.first));
     }
 }
 }
@@ -136,6 +137,6 @@ unsigned char entryType(int dirFd, const std::string& dir, const char* name, uns
     if (type != DT_UNKNOWN) return type;
     struct stat st{};
     if (::fstatat(dirFd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
-        throw std::filesystem::filesystem_error("Cannot stat", join(dir, name), std::error_code(errno, std::generic_category()));
+        throw std::filesystem::filesystem_error("Cannot stat", joinPath(dir, name), std::error_code(errno, std::generic_category()));
     return S_ISLNK(st.st_mode) ? DT_LNK : S_ISDIR(st.st_mode) ? DT_DIR : S_ISREG(st.st_mode) ? DT_REG : DT_UNKNOWN;
 }

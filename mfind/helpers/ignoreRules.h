@@ -20,6 +20,8 @@ public:
     bool empty() const { return rules.empty(); }
 };
 // Traversal copies rules into each subtree, so nested .gitignore rules remain scoped.
+// dir/name, spelled the way collectFiles spells the paths it lists.
+std::string joinPath(const std::string& dir, const std::string& name);
 std::vector<std::string> collectFiles(const std::filesystem::path& root,
                                      const IgnoreRules& overrides = IgnoreRules());
 // An entry's type from readdir's d_type, asking the filesystem only when it reports DT_UNKNOWN.

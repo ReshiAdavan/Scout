@@ -72,7 +72,7 @@ inline std::vector<Match> runRound(SearchSession& session, const Config& config)
         }
         matches = std::move(labeled);
     }
-    return queryFiles(matches, options, config.words);
+    return queryFiles(std::move(matches), options, config.words);
 }
 
 // A reload is committed only after a full round succeeds with it. If the new configuration

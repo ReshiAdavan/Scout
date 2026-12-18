@@ -129,6 +129,10 @@ int main(int argc, char** argv) {
             }
             const auto started = std::chrono::steady_clock::now();
             std::vector<Match> matches;
+            // Events that named only files limit the round to those files.
+            std::vector<std::string> changed;
+            const bool onlyChanged = options.watch && !firstRound && gate.changedPaths(options.root, changed);
+            session.limitNextScanTo(onlyChanged ? std::optional(std::move(changed)) : std::nullopt);
             try {
                 matches = reloadAndRun(argc, argv, session, active, configError, firstRound,
                                        [](const std::string& message) { std::cerr << "mfind: " << message << '\n'; });
@@ -153,7 +157,7 @@ int main(int argc, char** argv) {
                     std::cerr << '\n';
                 }
             }
-            if (options.watch) { printChanges(previous, matches, options); previous = matches; }
+            if (options.watch) printChanges(previous, matches, options);
             else if (options.countOnly || options.filesOnly) pretty::printSummaryLines(matches, options);
             else if (options.format == "pretty") {
                 pretty::printPretty(matches, options, words);
@@ -164,6 +168,7 @@ int main(int argc, char** argv) {
             if (options.stats) printStatistics(matches, options, words, session,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
             if (!options.watch) return matches.empty() ? 1 : 0;
+            previous = std::move(matches);
             pause();
         }
         return 0;

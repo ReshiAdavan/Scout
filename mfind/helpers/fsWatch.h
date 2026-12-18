@@ -1,11 +1,12 @@
 #pragma once
 // Filesystem change notification for --watch and --browse (docs/changes/SC-31.md).
 //
-// The watcher only answers "did anything relevant change since the last round?".
-// A round still re-inventories the tree, but the stat pre-check in SearchSession
-// means only changed files are read. When nothing changed, the round is skipped.
-// Lost or overflowed events, watcher failures and a periodic reconciliation all
-// fall back to a full round, so correctness never depends on event delivery.
+// The watcher answers "did anything relevant change since the last round?" and, when it can,
+// "which files?" (SC-42). A round for a known set of changed files rescans only those files;
+// anything the watcher cannot describe file by file (directories created, moved or removed,
+// ignore files, keyword or config files, lost or overflowed events, a restart) asks for a full
+// round, which re-inventories the tree. A periodic reconciliation also runs a full round, so
+// correctness never depends on event delivery.
 #include "ignoreRules.h"
 #include <algorithm>
 #include <atomic>
@@ -13,6 +14,8 @@
 #include <csignal>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -158,13 +161,23 @@ public:
     }
 
     // True if anything relevant changed since the previous call (or events may have been lost).
-    bool consumeChanges() {
-        if (!active) return true;
+    // `paths` receives the changed files (absolute, real) when every change since the previous
+    // call was a file event in the tree; it is cleared when a full round is needed.
+    bool consumeChanges(std::vector<std::string>* paths = nullptr) {
+        if (!active) { if (paths) paths->clear(); return true; }
 #if defined(__linux__)
         drain();
 #endif
-        return changed.exchange(false);
+        std::lock_guard<std::mutex> lock(dirtyMutex);
+        const bool any = changed.exchange(false);
+        if (paths) {
+            paths->clear();
+            if (any && !needFull) paths->assign(dirty.begin(), dirty.end());
+        }
+        dirty.clear(); needFull = false;
+        return any;
     }
+    const std::string& realRoot() const { return root; }
 
     // True when the watch set is stale (lost events, moved directories, ignore files changed);
     // the gate then starts the watcher again, which re-walks the tree.
@@ -198,6 +211,8 @@ public:
 #endif
         active = false;
         changed = true;
+        std::lock_guard<std::mutex> lock(dirtyMutex);
+        dirty.clear(); needFull = true;
     }
 
     // Whether a change at `path` (absolute, real) can affect a round.
@@ -221,6 +236,17 @@ public:
 
 private:
     std::atomic<bool> changed{true}, restart{false};
+    // Changed files since the last consumeChanges, or needFull when they cannot be listed.
+    std::mutex dirtyMutex;
+    std::set<std::string> dirty;
+    bool needFull = true;
+    void markFull() { std::lock_guard<std::mutex> lock(dirtyMutex); needFull = true; changed = true; }
+    void markFile(const std::string& path) {
+        std::lock_guard<std::mutex> lock(dirtyMutex);
+        if (dirty.size() >= kMaxDirty) needFull = true; else dirty.insert(path);
+        changed = true;
+    }
+    static constexpr size_t kMaxDirty = 4096;  // beyond this a full round is cheaper
     bool active = false;
     std::string root;
     std::vector<std::string> files, ignored;
@@ -274,27 +300,29 @@ private:
                 const auto* event = reinterpret_cast<const struct inotify_event*>(buffer + offset);
                 offset += ssize_t(sizeof(struct inotify_event) + event->len);
                 // Lost events may include a new directory that now has no watch: re-walk.
-                if (event->mask & IN_Q_OVERFLOW) { restart = true; changed = true; continue; }
+                if (event->mask & IN_Q_OVERFLOW) { restart = true; markFull(); continue; }
                 auto found = directories.find(event->wd);
                 if (found == directories.end()) continue;
                 const Directory dir = found->second;
-                if (event->mask & IN_IGNORED) { directories.erase(found); if (dir.tree) changed = true; continue; }
-                if (dir.tree && (event->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) && dir.path == root) { restart = true; changed = true; continue; }
+                if (event->mask & IN_IGNORED) { directories.erase(found); if (dir.tree) markFull(); continue; }
+                if (dir.tree && (event->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) && dir.path == root) { restart = true; markFull(); continue; }
                 if (!event->len) continue;
                 const auto path = dir.path / event->name;
                 const std::string name = event->name;
-                if (std::find(files.begin(), files.end(), path.string()) != files.end()) { changed = true; continue; }
+                if (std::find(files.begin(), files.end(), path.string()) != files.end()) { markFull(); continue; }
                 if (!dir.tree) continue;
-                if (name == ".gitignore" || (name == ".scoutignore" && dir.path == root)) { restart = true; changed = true; continue; }
+                if (name == ".gitignore" || (name == ".scoutignore" && dir.path == root)) { restart = true; markFull(); continue; }
                 if (name == ".git" || name == ".cache" || name == ".match_index") continue;
                 if (dir.rules && (dir.rules->shouldIgnore(path) || overrides.shouldIgnore(path))) continue;
-                if (relevant(path.string())) changed = true;
+                if (relevant(path.string())) {
+                    if (event->mask & IN_ISDIR) markFull(); else markFile(path.string());
+                }
                 if (!(event->mask & IN_ISDIR)) continue;
                 // A directory moved away keeps watches under its old paths: re-walk to drop them.
                 if (event->mask & IN_MOVED_FROM) { restart = true; continue; }
                 if (event->mask & (IN_CREATE | IN_MOVED_TO)) {
                     if (!addTree(path, dir.rules ? *dir.rules : IgnoreRules())) { stop(); return; }
-                    changed = true;  // a round that walked before the new watches were armed may have missed files
+                    markFull();  // a round that walked before the new watches were armed may have missed files
                 }
             }
         }
@@ -351,20 +379,22 @@ private:
                                                 kFSEventStreamEventFlagItemChangeOwner | kFSEventStreamEventFlagItemFinderInfoMod;
         for (size_t i = 0; i < count; ++i) {
             if (ids[i] <= self->startId) continue;
-            if (flags[i] & kFSEventStreamEventFlagRootChanged) { self->restart = true; self->changed = true; return; }
+            if (flags[i] & kFSEventStreamEventFlagRootChanged) { self->restart = true; self->markFull(); return; }
             const FSEventStreamEventFlags lost = kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
                                                  kFSEventStreamEventFlagKernelDropped;
-            if (flags[i] & lost) { self->changed = true; return; }
-            if ((flags[i] & anyItem) && !(flags[i] & itemFlags) && !modifiedJustNow(list[i])) continue;
+            if (flags[i] & lost) { self->markFull(); return; }
+            if ((flags[i] & anyItem) && !(flags[i] & itemFlags) &&
+                !((flags[i] & kFSEventStreamEventFlagItemIsFile) && modifiedJustNow(list[i]))) continue;  // a directory's fresh mtime would force a full round
             const auto path = std::filesystem::path(list[i]).lexically_normal();
             const std::string text = path.string();
-            if (std::find(self->files.begin(), self->files.end(), text) != self->files.end()) { self->changed = true; return; }
+            if (std::find(self->files.begin(), self->files.end(), text) != self->files.end()) { self->markFull(); return; }
             const auto name = path.filename().string();
-            if (name == ".gitignore" || name == ".scoutignore") { self->ruleCache.clear(); self->restart = true; self->changed = true; return; }
+            if (name == ".gitignore" || name == ".scoutignore") { self->ruleCache.clear(); self->restart = true; self->markFull(); return; }
             if (!self->relevant(text)) continue;
             if (self->ignoredInTree(path)) continue;
-            self->changed = true;
-            return;
+            // Directories (and events FSEvents could not attribute to a file) need a full round.
+            if ((flags[i] & kFSEventStreamEventFlagItemIsDir) || !(flags[i] & kFSEventStreamEventFlagItemIsFile)) self->markFull();
+            else self->markFile(text);
         }
     }
 #endif
@@ -375,6 +405,7 @@ class Gate {
 public:
     bool shouldScan(const std::string& backend, const Target& target) {
         const auto now = std::chrono::steady_clock::now();
+        changedFiles.clear();  // only an event-driven decision below lists files
         if (backend == "poll") { watcher.stop(); return true; }
         const bool targetChanged = target != watched;
         if (targetChanged) unavailable = false;
@@ -391,9 +422,26 @@ public:
             return true;  // the first round after (re)starting always runs
         }
         if (pending) { pending = false; watcher.consumeChanges(); return true; }
-        if (watcher.consumeChanges()) return true;
+        if (watcher.consumeChanges(&changedFiles)) {
+            if (now - lastFull >= std::chrono::seconds(30)) changedFiles.clear();  // reconcile instead
+            if (changedFiles.empty()) lastFull = now;
+            return true;
+        }
         if (now - lastFull >= std::chrono::seconds(30)) { lastFull = now; return true; }  // periodic reconciliation
         return false;
+    }
+    // After shouldScan returned true: the files the round may limit itself to, spelled from
+    // `root` the way collectFiles spells them, or false when the round must be full.
+    bool changedPaths(const std::string& root, std::vector<std::string>& out) {
+        out.clear();
+        if (changedFiles.empty() || !watcher.isActive()) return false;
+        const std::string& real = watcher.realRoot();
+        for (const auto& path : changedFiles) {
+            if (path.size() <= real.size() + 1 || path.compare(0, real.size(), real) != 0 || (real != "/" && path[real.size()] != '/')) return false;
+            out.push_back(joinPath(root, path.substr(real == "/" ? 1 : real.size() + 1)));
+        }
+        changedFiles.clear();
+        return true;
     }
     // Sleeps until the next round is due: up to `ms`, but with events a relevant change wakes
     // it early, after a short debounce so an editor's save burst becomes one round. Rounds start
@@ -420,12 +468,13 @@ public:
     static constexpr size_t kMinGapMs = 100;
 
     // The next call scans regardless of events (a round failed or the user asked to refresh).
-    void requestScan() { pending = true; }
+    void requestScan() { pending = true; changedFiles.clear(); }
     bool usingEvents() const { return watcher.isActive(); }
 
 private:
     Watcher watcher;
     Target watched;
+    std::vector<std::string> changedFiles;  // from the last event-driven decision
     bool pending = false, unavailable = false;
     std::chrono::steady_clock::time_point lastFull{};
 };

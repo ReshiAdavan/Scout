@@ -1,0 +1,723 @@
+{
+  "corpus": "one",
+  "machine": {
+    "platform": "macOS-15.1-arm64-arm-64bit",
+    "cpus": 12,
+    "argv": [
+      "bench/compare.py",
+      "--binary",
+      "mfind/mfind",
+      "--corpus",
+      "../bench37/one",
+      "--keywords-from",
+      "../inc",
+      "--sizes",
+      "5,2000,10000",
+      "--json",
+      "../c43one.json"
+    ]
+  },
+  "versions": {
+    "scout": "Scout edbfcea",
+    "rg": "ripgrep 16.0.0",
+    "grep": "ggrep (GNU grep) 3.12",
+    "ugrep": "ugrep 7.8.5 aarch64-apple-darwin24.6.0 +neon/AArch64; -P:pcre2jit; -z:zlib,bzip2,lzma,lz4,zstd,brotli,7z,tar/pax/cpio/zip",
+    "ag": "ag version 2.2.0",
+    "git": "git version 2.56.1"
+  },
+  "results": [
+    {
+      "keywords": 5,
+      "mode": "lines",
+      "reported": 69,
+      "tools": {
+        "scout": {
+          "best": 0.011887,
+          "median": 0.012306,
+          "peakRssBytes": 29425664,
+          "outputBytes": 11716,
+          "runs": [
+            0.021833,
+            0.012859,
+            0.011887,
+            0.012306,
+            0.011934
+          ],
+          "parity": true
+        },
+        "rg": {
+          "best": 0.012869,
+          "median": 0.014386,
+          "peakRssBytes": 5652480,
+          "outputBytes": 9020,
+          "runs": [
+            0.012869,
+            0.014386,
+            0.015864,
+            0.015911,
+            0.014237
+          ],
+          "parity": true
+        },
+        "grep": {
+          "best": 0.041996,
+          "median": 0.042264,
+          "peakRssBytes": 1835008,
+          "outputBytes": 9020,
+          "runs": [
+            0.042122,
+            0.045248,
+            0.045948,
+            0.041996,
+            0.042264
+          ],
+          "parity": true
+        },
+        "ugrep": {
+          "best": 0.010878,
+          "median": 0.010973,
+          "peakRssBytes": 3784704,
+          "outputBytes": 9020,
+          "runs": [
+            0.011146,
+            0.010878,
+            0.010973,
+            0.010995,
+            0.010928
+          ],
+          "parity": true
+        },
+        "ag": {
+          "best": 0.073152,
+          "median": 0.073463,
+          "peakRssBytes": 25952256,
+          "outputBytes": 9020,
+          "runs": [
+            0.079852,
+            0.073152,
+            0.073208,
+            0.073653,
+            0.073463
+          ],
+          "parity": true
+        }
+      }
+    },
+    {
+      "keywords": 5,
+      "mode": "count",
+      "reported": 1,
+      "tools": {
+        "scout": {
+          "best": 0.007548,
+          "median": 0.007737,
+          "peakRssBytes": 29327360,
+          "outputBytes": 73,
+          "runs": [
+            0.007737,
+            0.007775,
+            0.007772,
+            0.007548,
+            0.007683
+          ],
+          "parity": true
+        },
+        "rg": {
+          "best": 0.012691,
+          "median": 0.014213,
+          "peakRssBytes": 5636096,
+          "outputBytes": 73,
+          "runs": [
+            0.014319,
+            0.014244,
+            0.012939,
+            0.014213,
+            0.012691
+          ],
+          "parity": true
+        },
+        "grep": {
+          "best": 0.034898,
+          "median": 0.038388,
+          "peakRssBytes": 1835008,
+          "outputBytes": 73,
+          "runs": [
+            0.034898,
+            0.03841,
+            0.038439,
+            0.035175,
+            0.038388
+          ],
+          "parity": true
+        },
+        "ugrep": {
+          "best": 0.010612,
+          "median": 0.010743,
+          "peakRssBytes": 3801088,
+          "outputBytes": 73,
+          "runs": [
+            0.01086,
+            0.010745,
+            0.010612,
+            0.010743,
+            0.010734
+          ],
+          "parity": true
+        },
+        "ag": {
+          "best": 0.032537,
+          "median": 0.032588,
+          "peakRssBytes": 25968640,
+          "outputBytes": 73,
+          "runs": [
+            0.033026,
+            0.032673,
+            0.032579,
+            0.032588,
+            0.032537
+          ],
+          "parity": true
+        }
+      }
+    },
+    {
+      "keywords": 5,
+      "mode": "ignore-case",
+      "reported": 69,
+      "tools": {
+        "scout": {
+          "best": 0.011716,
+          "median": 0.011761,
+          "peakRssBytes": 29425664,
+          "outputBytes": 11716,
+          "runs": [
+            0.011771,
+            0.011758,
+            0.011716,
+            0.011794,
+            0.011761
+          ],
+          "parity": true
+        },
+        "scout unicode": {
+          "best": 0.037019,
+          "median": 0.037305,
+          "peakRssBytes": 53723136,
+          "outputBytes": 11716,
+          "runs": [
+            0.037305,
+            0.037114,
+            0.037376,
+            0.037019,
+            0.052482
+          ],
+          "parity": true
+        },
+        "rg": {
+          "best": 0.016596,
+          "median": 0.018182,
+          "peakRssBytes": 5898240,
+          "outputBytes": 9020,
+          "runs": [
+            0.018283,
+            0.01836,
+            0.018111,
+            0.018182,
+            0.016596
+          ],
+          "parity": true
+        },
+        "rg ascii": {
+          "best": 0.016501,
+          "median": 0.017746,
+          "peakRssBytes": 5701632,
+          "outputBytes": 9020,
+          "runs": [
+            0.017746,
+            0.016765,
+            0.018037,
+            0.016501,
+            0.019537
+          ],
+          "parity": true
+        },
+        "grep": {
+          "best": 0.057044,
+          "median": 0.057154,
+          "peakRssBytes": 1835008,
+          "outputBytes": 9020,
+          "runs": [
+            0.057248,
+            0.057211,
+            0.057154,
+            0.057144,
+            0.057044
+          ],
+          "parity": true
+        },
+        "ugrep": {
+          "best": 0.014549,
+          "median": 0.014636,
+          "peakRssBytes": 3784704,
+          "outputBytes": 9020,
+          "runs": [
+            0.014973,
+            0.014618,
+            0.014549,
+            0.014711,
+            0.014636
+          ],
+          "parity": true
+        },
+        "ag": {
+          "best": 0.08716,
+          "median": 0.098802,
+          "peakRssBytes": 25952256,
+          "outputBytes": 9020,
+          "runs": [
+            0.093759,
+            0.099327,
+            0.098802,
+            0.08716,
+            0.099305
+          ],
+          "parity": true
+        }
+      }
+    },
+    {
+      "keywords": 2000,
+      "mode": "lines",
+      "reported": 54195,
+      "tools": {
+        "scout": {
+          "best": 0.030907,
+          "median": 0.031121,
+          "peakRssBytes": 68435968,
+          "outputBytes": 10943002,
+          "runs": [
+            0.031305,
+            0.031686,
+            0.03102,
+            0.030907,
+            0.031121
+          ],
+          "parity": true
+        },
+        "rg": {
+          "best": 0.081537,
+          "median": 0.082955,
+          "peakRssBytes": 49233920,
+          "outputBytes": 7666647,
+          "runs": [
+            0.082143,
+            0.081537,
+            0.087919,
+            0.084016,
+            0.082955
+          ],
+          "parity": true
+        },
+        "grep": {
+          "best": 0.166059,
+          "median": 0.167947,
+          "peakRssBytes": 4063232,
+          "outputBytes": 7666647,
+          "runs": [
+            0.167896,
+            0.169514,
+            0.183505,
+            0.166059,
+            0.167947
+          ],
+          "parity": true
+        },
+        "ugrep": {
+          "best": 0.05423,
+          "median": 0.054891,
+          "peakRssBytes": 9355264,
+          "outputBytes": 7666647,
+          "runs": [
+            0.05423,
+            0.054976,
+            0.055009,
+            0.054891,
+            0.054428
+          ],
+          "parity": true
+        }
+      }
+    },
+    {
+      "keywords": 2000,
+      "mode": "count",
+      "reported": 1,
+      "tools": {
+        "scout": {
+          "best": 0.019727,
+          "median": 0.020418,
+          "peakRssBytes": 43319296,
+          "outputBytes": 76,
+          "runs": [
+            0.02131,
+            0.020464,
+            0.020418,
+            0.019727,
+            0.019871
+          ],
+          "parity": true
+        },
+        "rg": {
+          "best": 0.073753,
+          "median": 0.074703,
+          "peakRssBytes": 33210368,
+          "outputBytes": 76,
+          "runs": [
+            0.076787,
+            0.073753,
+            0.074703,
+            0.073764,
+            0.075171
+          ],
+          "parity": true
+        },
+        "grep": {
+          "best": 0.147915,
+          "median": 0.148607,
+          "peakRssBytes": 4096000,
+          "outputBytes": 76,
+          "runs": [
+            0.148607,
+            0.148844,
+            0.147915,
+            0.148732,
+            0.148135
+          ],
+          "parity": true
+        },
+        "ugrep": {
+          "best": 0.048244,
+          "median": 0.048586,
+          "peakRssBytes": 9306112,
+          "outputBytes": 76,
+          "runs": [
+            0.048583,
+            0.049094,
+            0.048586,
+            0.048699,
+            0.048244
+          ],
+          "parity": true
+        }
+      }
+    },
+    {
+      "keywords": 2000,
+      "mode": "ignore-case",
+      "reported": 80670,
+      "tools": {
+        "scout": {
+          "best": 0.034824,
+          "median": 0.034981,
+          "peakRssBytes": 82804736,
+          "outputBytes": 17983889,
+          "runs": [
+            0.035175,
+            0.035491,
+            0.03497,
+            0.034981,
+            0.034824
+          ],
+          "parity": true
+        },
+        "scout unicode": {
+          "best": 0.060664,
+          "median": 0.061021,
+          "peakRssBytes": 90488832,
+          "outputBytes": 17983889,
+          "runs": [
+            0.060664,
+            0.061755,
+            0.076465,
+            0.060969,
+            0.061021
+          ],
+          "parity": true
+        },
+        "rg": {
+          "best": 1.188493,
+          "median": 1.191771,
+          "peakRssBytes": 107577344,
+          "outputBytes": 11426242,
+          "runs": [
+            1.188978,
+            1.191771,
+            1.188493,
+            1.193661,
+            1.195203
+          ],
+          "parity": true
+        },
+        "rg ascii": {
+          "best": 1.185333,
+          "median": 1.188248,
+          "peakRssBytes": 103317504,
+          "outputBytes": 11426242,
+          "runs": [
+            1.198286,
+            1.188248,
+            1.185333,
+            1.186375,
+            1.188886
+          ],
+          "parity": true
+        },
+        "grep": {
+          "best": 0.160059,
+          "median": 0.160245,
+          "peakRssBytes": 3932160,
+          "outputBytes": 11426242,
+          "runs": [
+            0.160888,
+            0.160245,
+            0.160059,
+            0.160066,
+            0.160489
+          ],
+          "parity": true
+        },
+        "ugrep": {
+          "best": 0.145991,
+          "median": 0.146512,
+          "peakRssBytes": 15990784,
+          "outputBytes": 11426242,
+          "runs": [
+            0.146512,
+            0.147819,
+            0.146362,
+            0.145991,
+            0.146908
+          ],
+          "parity": true
+        }
+      }
+    },
+    {
+      "keywords": 10000,
+      "mode": "lines",
+      "reported": 166640,
+      "tools": {
+        "scout": {
+          "best": 0.071992,
+          "median": 0.072861,
+          "peakRssBytes": 198328320,
+          "outputBytes": 44641284,
+          "runs": [
+            0.073201,
+            0.072861,
+            0.073144,
+            0.071992,
+            0.072006
+          ],
+          "parity": true
+        },
+        "rg": {
+          "best": 0.116238,
+          "median": 0.117633,
+          "peakRssBytes": 47202304,
+          "outputBytes": 23468913,
+          "runs": [
+            0.117633,
+            0.116238,
+            0.116318,
+            0.118614,
+            0.117976
+          ],
+          "parity": true
+        },
+        "grep": {
+          "best": 0.19892,
+          "median": 0.200547,
+          "peakRssBytes": 11190272,
+          "outputBytes": 23468913,
+          "runs": [
+            0.19892,
+            0.199184,
+            0.203825,
+            0.204444,
+            0.200547
+          ],
+          "parity": true
+        },
+        "ugrep": {
+          "best": 0.112135,
+          "median": 0.112426,
+          "peakRssBytes": 31096832,
+          "outputBytes": 23468913,
+          "runs": [
+            0.112426,
+            0.11221,
+            0.112972,
+            0.112135,
+            0.113487
+          ],
+          "parity": true
+        }
+      }
+    },
+    {
+      "keywords": 10000,
+      "mode": "count",
+      "reported": 1,
+      "tools": {
+        "scout": {
+          "best": 0.039,
+          "median": 0.039674,
+          "peakRssBytes": 85770240,
+          "outputBytes": 77,
+          "runs": [
+            0.040097,
+            0.039674,
+            0.039,
+            0.039643,
+            0.040296
+          ],
+          "parity": true
+        },
+        "rg": {
+          "best": 0.100337,
+          "median": 0.100648,
+          "peakRssBytes": 14811136,
+          "outputBytes": 77,
+          "runs": [
+            0.100704,
+            0.100602,
+            0.100337,
+            0.100648,
+            0.102057
+          ],
+          "parity": true
+        },
+        "grep": {
+          "best": 0.160798,
+          "median": 0.161212,
+          "peakRssBytes": 11223040,
+          "outputBytes": 77,
+          "runs": [
+            0.161212,
+            0.161763,
+            0.160932,
+            0.160798,
+            0.161313
+          ],
+          "parity": true
+        },
+        "ugrep": {
+          "best": 0.094056,
+          "median": 0.094223,
+          "peakRssBytes": 31145984,
+          "outputBytes": 77,
+          "runs": [
+            0.094056,
+            0.095661,
+            0.094223,
+            0.095766,
+            0.094079
+          ],
+          "parity": true
+        }
+      }
+    },
+    {
+      "keywords": 10000,
+      "mode": "ignore-case",
+      "reported": 240967,
+      "tools": {
+        "scout": {
+          "best": 0.091114,
+          "median": 0.091611,
+          "peakRssBytes": 288620544,
+          "outputBytes": 78972634,
+          "runs": [
+            0.092416,
+            0.091611,
+            0.091114,
+            0.093244,
+            0.091441
+          ],
+          "parity": true
+        },
+        "scout unicode": {
+          "best": 0.12018,
+          "median": 0.12145,
+          "peakRssBytes": 291127296,
+          "outputBytes": 78972634,
+          "runs": [
+            0.121189,
+            0.12018,
+            0.136951,
+            0.12145,
+            0.137094
+          ],
+          "parity": true
+        },
+        "rg": {
+          "best": 12.61005,
+          "median": 12.656588,
+          "peakRssBytes": 880852992,
+          "outputBytes": 33401258,
+          "runs": [
+            12.656588,
+            12.627832,
+            12.66572,
+            12.690388,
+            12.61005
+          ],
+          "parity": true
+        },
+        "rg ascii": {
+          "best": 12.57869,
+          "median": 12.589165,
+          "peakRssBytes": 871596032,
+          "outputBytes": 33401258,
+          "runs": [
+            12.622177,
+            12.588654,
+            12.589165,
+            12.589376,
+            12.57869
+          ],
+          "parity": true
+        },
+        "grep": {
+          "best": 0.175385,
+          "median": 0.177392,
+          "peakRssBytes": 10764288,
+          "outputBytes": 33401258,
+          "runs": [
+            0.178096,
+            0.175849,
+            0.177392,
+            0.177426,
+            0.175385
+          ],
+          "parity": true
+        },
+        "ugrep": {
+          "best": 0.290457,
+          "median": 0.293968,
+          "peakRssBytes": 55312384,
+          "outputBytes": 33401258,
+          "runs": [
+            0.293968,
+            0.290722,
+            0.290457,
+            0.300481,
+            0.295439
+          ],
+          "parity": true
+        }
+      }
+    }
+  ]
+}

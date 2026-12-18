@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Deterministic correctness-checked end-to-end benchmark (POSIX, Python 3)."""
-import argparse, json, os, pathlib, platform, random, select, signal, subprocess, tempfile, time
+import argparse, json, os, pathlib, platform, random, select, signal, subprocess, sys, tempfile, time
+sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+import peakrss
 parser=argparse.ArgumentParser()
 parser.add_argument('--binary',default='mfind/mfind')
 parser.add_argument('--scale',type=int,default=1)
@@ -10,13 +12,11 @@ binary=str(pathlib.Path(args.binary).resolve())
 report={'platform':platform.platform(),'python':platform.python_version(),'scale':args.scale,'binary':binary,'runs':[]}
 report['compiler']=subprocess.run(['clang++','--version'],capture_output=True,text=True).stdout.splitlines()[0]
 def measured(command,cwd):
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        started=time.perf_counter(); proc=subprocess.Popen(command,cwd=cwd,stdout=out,stderr=err)
-        _,status,usage=os.wait4(proc.pid,0); proc.returncode=os.waitstatus_to_exitcode(status)
-        elapsed=time.perf_counter()-started
-        out.seek(0); err.seek(0); data=out.read(); errors=err.read()
-        if proc.returncode not in (0,1): raise RuntimeError(errors.decode())
-        rss=usage.ru_maxrss if platform.system()=='Darwin' else usage.ru_maxrss*1024
+    # peakrss.run measures the command alone; wait4 from Python would report Python's own RSS.
+    with tempfile.TemporaryFile() as out:
+        code,elapsed,rss,errors=peakrss.run(command,cwd=cwd,stdout=out)
+        out.seek(0); data=out.read()
+        if code not in (0,1): raise RuntimeError(errors.decode())
         return json.loads(data),json.loads(errors)['statistics'],elapsed,rss
 with tempfile.TemporaryDirectory() as directory:
     root=pathlib.Path(directory)

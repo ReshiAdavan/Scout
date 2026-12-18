@@ -41,3 +41,4 @@ mfind/run_tests
 .cache/
 mfind/.version
 bench/keywords/id*.txt
+__pycache__/

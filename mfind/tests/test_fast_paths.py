@@ -2,10 +2,11 @@
 
 A run with --cache goes through the full pipeline: every match is fingerprinted, located,
 given context and UTF-16 ranges, kept, sorted and then printed. One-shot runs skip whatever
-their output does not print. This test compares the two on random corpora across formats,
-tokenizers, options and thread counts.
+their output does not print, stream results as files finish and use the SIMD prefilter for small
+keyword sets; the reference runs with SCOUT_MATCHER=dfa. This test compares the two on random
+corpora across formats, tokenizers, options and thread counts.
 """
-import json, pathlib, random, re, subprocess, sys, tempfile
+import json, os, pathlib, random, re, subprocess, sys, tempfile
 
 binary = str(pathlib.Path(sys.argv[1]).resolve())
 rng = random.Random(37)
@@ -39,7 +40,10 @@ with tempfile.TemporaryDirectory() as directory:
         ['getUserName', 'café', 'straße'],
         ['\U0001f600', 'x' * 40, 'k'],
         ['nomatch-at-all'],
+        [rng.choice(PIECES).strip() + rng.choice(PIECES).strip() + str(i % 7) for i in range(80)] + ['foo', 'ab'],  # > 64: automaton only
     ]
+    keyword_sets[-1] = [w for w in dict.fromkeys(keyword_sets[-1]) if w]
+    assert len(keyword_sets[-1]) > 64, len(keyword_sets[-1])
     cache = root / 'reference.cache'
     checked = 0
     for case in range(200):
@@ -64,7 +68,9 @@ with tempfile.TemporaryDirectory() as directory:
         if rng.random() < .2: args += ['--color', 'always']
         args += ['--threads', rng.choice(['1', '3', '4']), '--slice-kb', rng.choice(['1', '8192'])]
         if cache.exists(): cache.unlink()
-        reference = subprocess.run([binary, *args, '--cache', str(cache)], cwd=root, capture_output=True, timeout=30)
+        # The reference also uses the automaton for every keyword set, so it checks the SIMD prefilter too.
+        reference = subprocess.run([binary, *args, '--cache', str(cache)], cwd=root, capture_output=True, timeout=30,
+                                   env={**os.environ, 'SCOUT_MATCHER': 'dfa'})
         fast = subprocess.run([binary, *args], cwd=root, capture_output=True, timeout=30)
         assert fast.returncode == reference.returncode, (args, fast, reference)
         assert untimed(fast.stdout) == untimed(reference.stdout), (args, fast.stdout[:2000], reference.stdout[:2000])

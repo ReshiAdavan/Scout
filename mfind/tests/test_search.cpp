@@ -96,6 +96,29 @@ TEST(Session_ReusesMatcherAcrossRounds) {
     EXPECT_EQ(session.matcherBuilds, size_t(2));
 }
 
+// Sets of up to 64 keywords of 3 bytes or more scan with the prefilter; larger sets, shorter
+// keywords and SCOUT_MATCHER=dfa use the automaton alone, with the same matches.
+TEST(Session_ChoosesPrefilterBySetSize) {
+    TempDir dir;
+    { std::ofstream f(dir.path / "a.txt"); f << "kw1 kw16 kw17"; }  // kw1 three times, kw16, kw17
+    Options options; options.root = dir.path.string(); options.keywords = "";
+    std::vector<std::string> words;
+    for (int i = 1; i <= 17; ++i) words.push_back("kw" + std::to_string(i));
+    const std::vector<std::string> small(words.begin(), words.begin() + 16);
+    SearchSession session;
+    EXPECT_EQ(session.scan(options, small).size(), size_t(4));
+    EXPECT_TRUE(session.prefilterActive());
+    EXPECT_EQ(session.scan(options, words).size(), size_t(5));
+    EXPECT_TRUE(!session.prefilterActive());
+    EXPECT_EQ(session.scan(options, {"kw1", "kw"}).size(), size_t(6));
+    EXPECT_TRUE(!session.prefilterActive());
+    ::setenv("SCOUT_MATCHER", "dfa", 1);
+    SearchSession automatonOnly;
+    EXPECT_EQ(automatonOnly.scan(options, small).size(), size_t(4));
+    EXPECT_TRUE(!automatonOnly.prefilterActive());
+    ::unsetenv("SCOUT_MATCHER");
+}
+
 #include "../helpers/browse.h"
 // Browse navigation crosses files, filters keep the selection, and narrow panes truncate from the left.
 TEST(Browse_NavigationFilterAndFit) {

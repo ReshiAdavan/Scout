@@ -14,7 +14,7 @@ Scout (`mfind`) is a C++17 tool that finds many literal keywords at once in a so
 
 1. Exact results: matches depend only on file contents and the query, never on thread count, slice size, cache state or watch history.
 2. One read per changed file per round, and none for unchanged files while retained results fit in `--index-mb` (sections 6.7, 17.2).
-3. Matching in time linear in input size, independent of keyword count.
+3. Matching in time linear in input size plus total keyword length.
 4. Working memory of about one file buffer per worker, plus the matcher table and the round's result records, which grow with the number of matches (sections 11.2, 17.14).
 5. No silent loss: skipped files are named, and an unreadable file, or one that changes during its read, fails a one-shot run (exit 2) instead of being dropped. Watch retries it next round.
 6. No runtime dependencies beyond C++17, POSIX and CoreServices on macOS.
@@ -37,6 +37,7 @@ Regular expressions, fuzzy matching or ranking; full Unicode case folding and wo
 | Config | Reload | `helpers/configReload.h` | `Config`, transactional reload, `runRound`, `reloadAndRun` |
 | Inventory | Traversal | `helpers/ignoreRules.{h,cpp}` | Recursive walk with scoped `.gitignore` and `.scoutignore` |
 | Core | Matcher | `core/ahoCorasick.h` | Trie to dense DFA compile; `scan(data, size, emit)` |
+| Core | Prefilter | `core/teddy.h` | SIMD literal prefilter for up to 16 keywords of 3 bytes or more; hands costly buffers to the automaton |
 | Core | Session | `core/searchSession.h` | Per-file cache, worker pool, large-file path, retention, snapshots |
 | Core | Parallel helpers | `core/parallel.h` | `parallelFor`, block-parallel FNV-1a fingerprint |
 | Core | Result type | `core/match.h` | `Match`, `matchLength`, `extractContext` |
@@ -384,6 +385,8 @@ for (k = outStart[state]; k < outStart[state + 1]; ++k)
 
 One dependent table load per byte, no fail-link walk, no allocation. Matches arrive in end-offset order.
 
+**Prefilter** (`core/teddy.h`). For sets of up to 16 keywords, none shorter than 3 bytes, `SearchSession::scanText` runs a Teddy-style prefilter first. Nibble tables flag the buckets that may match at each offset, 16 or 32 bytes per shuffle (AVX2, SSSE3 or NEON, picked at run time; a scalar loop otherwise), and flagged offsets are confirmed by comparing whole patterns. Occurrences arrive in start order; every caller sorts by start. Confirming is budgeted against about 8 units per byte of automaton work: when it costs more, the prefilter returns the next candidate's offset and the automaton finishes the buffer from there, so the scan stays O(n + total keyword length + z). Larger sets, sets with a shorter keyword, and `SCOUT_MATCHER=dfa` use the automaton alone.
+
 Example `{ab, bc, abc}`: solid edges are trie edges, and dotted edges are the failure links `build()` folds into the table.
 
 ```mermaid
@@ -722,6 +725,7 @@ On one 43 MB file with 4 threads, peak RSS is 49 MB for `bytes`, 87 MB for `unic
 | debounce / min gap / reconciliation | 20 ms / 100 ms / 30 s | compile-time constants |
 | racy-clean window | 2 s | compile-time constant |
 | context bytes | 30 each side | compile-time constant |
+| prefilter | up to 16 keywords, each 3 bytes or more | compile-time constant; `SCOUT_MATCHER=dfa` turns it off (benchmarks and tests only) |
 
 ---
 
@@ -777,6 +781,7 @@ On the 2,751-file tree (29 MB), watch latency is 123 / 134 ms with 5 keywords an
 | Decision | Chosen | Rejected | Why |
 |---|---|---|---|
 | Matcher | Dense DFA over byte classes | Trie with fail links; per-keyword `memmem`; regex engine | One load per byte, keyword-count independent; byte classes keep the table small |
+| Prefilter | Teddy for up to 16 keywords of 3 bytes or more, budgeted, automaton finishes | No prefilter; Teddy for up to 64 | About 0.66x the automaton's time on rare keywords; 24 to 40 common words ran up to 1.7x slower without tripping the budget (SC-40) |
 | Case folding (`bytes`) | In the class map | Lowercasing the buffer | Zero scan cost, no copy |
 | Normalized matching | Normalize, scan, map back (ADR-002) | Fold inside the automaton; link ICU | Handles multi-byte folds and separator removal; no runtime dependency |
 | Offset map | Run-length runs, 16 B per run | 2 x `uint32_t` per byte | 412 MB to 120 MB peak on 43 MB `ident`; removes the 4 GiB limit |

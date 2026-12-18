@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <ctime>
 #include <thread>
 #include <vector>
 
@@ -291,7 +292,10 @@ private:
                 if (!(event->mask & IN_ISDIR)) continue;
                 // A directory moved away keeps watches under its old paths: re-walk to drop them.
                 if (event->mask & IN_MOVED_FROM) { restart = true; continue; }
-                if ((event->mask & (IN_CREATE | IN_MOVED_TO)) && !addTree(path, dir.rules ? *dir.rules : IgnoreRules())) { stop(); return; }
+                if (event->mask & (IN_CREATE | IN_MOVED_TO)) {
+                    if (!addTree(path, dir.rules ? *dir.rules : IgnoreRules())) { stop(); return; }
+                    changed = true;  // a round that walked before the new watches were armed may have missed files
+                }
             }
         }
     }
@@ -328,6 +332,14 @@ private:
 
     FSEventStreamEventId startId = 0;
 
+    // A truncation can arrive flagged as metadata only; a fresh mtime tells it from an atime update.
+    static bool modifiedJustNow(const char* path) {
+        struct stat st{};
+        if (::lstat(path, &st) != 0) return false;
+        const auto age = std::time(nullptr) - st.st_mtimespec.tv_sec;
+        return age >= 0 && age <= 2;  // a future mtime would count on every read
+    }
+
     static void callback(ConstFSEventStreamRef, void* info, size_t count, void* paths, const FSEventStreamEventFlags* flags, const FSEventStreamEventId* ids) {
         auto* self = static_cast<Watcher*>(info);
         auto** list = static_cast<char**>(paths);
@@ -343,7 +355,7 @@ private:
             const FSEventStreamEventFlags lost = kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
                                                  kFSEventStreamEventFlagKernelDropped;
             if (flags[i] & lost) { self->changed = true; return; }
-            if ((flags[i] & anyItem) && !(flags[i] & itemFlags)) continue;
+            if ((flags[i] & anyItem) && !(flags[i] & itemFlags) && !modifiedJustNow(list[i])) continue;
             const auto path = std::filesystem::path(list[i]).lexically_normal();
             const std::string text = path.string();
             if (std::find(self->files.begin(), self->files.end(), text) != self->files.end()) { self->changed = true; return; }

@@ -141,3 +141,38 @@ TEST(RangeSync_MatchesFullWalk) {
         }
     }
 }
+
+TEST(Snapshot_RecentCtimeIsNotTrusted) {
+    const auto now = std::chrono::system_clock::now();
+    const int64_t seconds = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+    FileStat st; st.inode = 1; st.size = 10;
+    st.mtimeSec = seconds - 3600; st.ctimeSec = seconds - 3600;
+    EXPECT_TRUE(trustedStat(st, now) == st);
+    st.ctimeSec = seconds;  // mtime restored into the past (cp -p, rsync -t), changed just now
+    EXPECT_FALSE(trustedStat(st, now).valid());
+    st.ctimeSec = seconds - 3600; st.mtimeSec = seconds;
+    EXPECT_FALSE(trustedStat(st, now).valid());
+}
+
+// Every byte offset, taken modulo a slice bound, lands on or next to an ident separator at least
+// once: the text repeats with a period (7) that shares no factor with most slice sizes.
+TEST(Session_IdentSeamsMatchUnsplit) {
+    TempDir dir;
+    std::string text; for (int i = 0; i < 300; ++i) text += "ab_c-d ";
+    { std::ofstream out(dir.path / "a.txt"); out << text; }
+    const std::vector<std::string> words = {"ab_c-d", "abcd", "c-d", "b_c", "d ab"};
+    Options options; options.root = dir.path.string(); options.keywords = ""; options.tokenizer = "ident";
+    const auto key = [](const std::vector<Match>& ms) {
+        std::vector<std::tuple<size_t, std::string, size_t, size_t>> out;
+        for (const auto& m : ms) out.emplace_back(m.byteOffset, m.keyword, m.line, m.column);
+        return out;
+    };
+    options.threads = 1;
+    const auto whole = key(SearchSession().scan(options, words));
+    EXPECT_TRUE(!whole.empty());
+    for (size_t slice = 1; slice <= 64; ++slice)
+        for (size_t threads : {size_t(1), size_t(4)}) {
+            options.sliceBytes = slice; options.threads = threads;
+            EXPECT_TRUE(key(SearchSession().scan(options, words)) == whole);
+        }
+}

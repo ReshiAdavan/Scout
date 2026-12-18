@@ -77,7 +77,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (options.version) { std::cout << "Scout " << SCOUT_VERSION << '\n'; return 0; }
-        std::signal(SIGINT, signalHandler); std::signal(SIGTERM, signalHandler);
+        // A one-shot run keeps the default action, so Ctrl-C stops it with the signal's status.
+        if (options.watch || options.browse) { std::signal(SIGINT, signalHandler); std::signal(SIGTERM, signalHandler); }
         if (options.browse) { browse::stopFlag = &running; return browse::runBrowse(argc, argv, loadConfig(argc, argv, false)); }
         SearchSession session;
         std::vector<Match> previous;

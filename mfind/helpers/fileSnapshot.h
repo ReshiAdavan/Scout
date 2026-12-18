@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include "../core/parallel.h"
 // One coherent read of a file. Hashing, matching, word checks, line numbers and
 // UTF-16 ranges all come from this single buffer. See docs/changes/SC-26.md.
@@ -43,8 +44,9 @@ inline FileStat fileStat(const struct stat& st) {
 // on the next round, and is trusted once its mtime is safely in the past.
 inline FileStat trustedStat(const FileStat& st, std::chrono::system_clock::time_point readStart) {
     const int64_t start = std::chrono::duration_cast<std::chrono::nanoseconds>(readStart.time_since_epoch()).count();
-    const int64_t mtime = st.mtimeSec * 1000000000LL + st.mtimeNsec;
-    return mtime >= start - 2000000000LL ? FileStat{} : st;
+    // ctime too: it catches a rewrite whose mtime was restored (cp -p, rsync -t).
+    const int64_t changed = std::max(st.mtimeSec * 1000000000LL + st.mtimeNsec, st.ctimeSec * 1000000000LL + st.ctimeNsec);
+    return changed >= start - 2000000000LL ? FileStat{} : st;
 }
 
 // stat() without reading. Throws RetryScan if the file vanished.

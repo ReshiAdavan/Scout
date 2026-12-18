@@ -53,9 +53,11 @@ def make_tree(root):
 
 
 def backdate(top):
-    # Files written in the last 2 s are "racily clean": their stat is not trusted yet (SC-31).
+    # Files changed in the last 2 s are "racily clean": their stat is not trusted yet (SC-31).
+    # That counts ctime too, which cannot be set back, so wait out the window as well.
     old = time.time() - 60
     for p in top.rglob('*'): os.utime(p, (old, old))
+    time.sleep(2.1)
 
 
 for backend in ['poll', 'auto', 'events']:
@@ -81,6 +83,7 @@ for backend in ['poll', 'auto', 'events']:
             # Modify an existing file.
             (root / 'data' / 'f3.txt').write_text('a foo appears\n')
             wait_for(lambda: any(e.get('file', '').endswith('f3.txt') for e in events(root)), 'modified file', proc)
+            wait_for(lambda: any(s['readFiles'] for s in stats(root)[before:]), 'stats of the round that read it', proc)
             changed = [s for s in stats(root)[before:] if s['readFiles']]
             assert changed and all(s['readFiles'] == 1 for s in changed), changed
 

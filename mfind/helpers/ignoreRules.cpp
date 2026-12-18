@@ -2,6 +2,11 @@
 #include <algorithm>
 #include <fstream>
 #include <stdexcept>
+#include <cerrno>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 namespace {
 std::string globRegex(const std::string& glob) {
@@ -31,16 +36,43 @@ std::string globRegex(const std::string& glob) {
     }
     return result;
 }
-void walk(const std::filesystem::path& dir, IgnoreRules rules, const IgnoreRules& overrides,
-          std::vector<std::string>& files) {
-    rules.loadFromFile((dir / ".gitignore").string());
-    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-        if (entry.is_symlink()) continue;
-        const auto name = entry.path().filename().string();
-        if (name == ".git" || name == ".cache" || name == ".match_index") continue;
-        if (rules.shouldIgnore(entry.path()) || overrides.shouldIgnore(entry.path())) continue;
-        if (entry.is_directory()) walk(entry.path(), rules, overrides, files);
-        else if (entry.is_regular_file()) files.push_back(entry.path().string());
+// Joins like std::filesystem::path::operator/ for a relative child name.
+std::string join(const std::string& dir, const char* name) {
+    std::string path = dir;
+    if (!path.empty() && path.back() != '/') path += '/';
+    return path += name;
+}
+// Hands ignore rules absolute paths, so matching never asks for the working directory.
+void walk(const std::string& dir, const std::filesystem::path& absoluteDir, IgnoreRules rules,
+          const IgnoreRules& overrides, std::vector<std::string>& files) {
+    rules.loadFromFile(join(dir, ".gitignore"));
+    std::vector<std::pair<std::string, bool>> children;  // name, is directory
+    {
+        DIR* stream = ::opendir(dir.c_str());
+        if (!stream) throw std::filesystem::filesystem_error("Cannot open directory", dir, std::error_code(errno, std::generic_category()));
+        struct Closer { DIR* d; ~Closer() { ::closedir(d); } } closer{stream};
+        // readdir returns null both at the end and on error; only errno tells them apart.
+        for (;;) {
+            errno = 0;
+            const dirent* entry = ::readdir(stream);
+            if (!entry) {
+                if (errno) throw std::filesystem::filesystem_error("Cannot read directory", dir, std::error_code(errno, std::generic_category()));
+                break;
+            }
+            const char* name = entry->d_name;
+            if (!std::strcmp(name, ".") || !std::strcmp(name, "..")) continue;
+            if (!std::strcmp(name, ".git") || !std::strcmp(name, ".cache") || !std::strcmp(name, ".match_index")) continue;
+            const unsigned char type = entryType(::dirfd(stream), dir, name, entry->d_type);
+            if (type == DT_DIR || type == DT_REG) children.emplace_back(name, type == DT_DIR);
+        }
+    }
+    for (const auto& child : children) {
+        if (!rules.empty() || !overrides.empty()) {
+            const auto absolute = absoluteDir / child.first;
+            if (rules.shouldIgnore(absolute, child.second) || overrides.shouldIgnore(absolute, child.second)) continue;
+        }
+        if (child.second) walk(join(dir, child.first.c_str()), absoluteDir / child.first, rules, overrides, files);
+        else files.push_back(join(dir, child.first.c_str()));
     }
 }
 }
@@ -70,7 +102,11 @@ void IgnoreRules::loadFromFile(const std::string& path) {
     }
 }
 bool IgnoreRules::shouldIgnore(const std::filesystem::path& path) const {
+    if (rules.empty()) return false;
     const auto absolute = std::filesystem::absolute(path).lexically_normal();
+    return shouldIgnore(absolute, std::filesystem::is_directory(absolute));
+}
+bool IgnoreRules::shouldIgnore(const std::filesystem::path& absolute, bool isDirectoryPath) const {
     bool ignored = false;
     for (const auto& rule : rules) {
         const auto relative = absolute.lexically_relative(rule.base);
@@ -80,7 +116,7 @@ bool IgnoreRules::shouldIgnore(const std::filesystem::path& path) const {
             if (!prefix.empty()) prefix += '/';
             prefix += it->string();
             const bool ancestor = std::next(it) != relative.end();
-            const bool isDirectory = ancestor || std::filesystem::is_directory(absolute);
+            const bool isDirectory = ancestor || isDirectoryPath;
             if ((!rule.directory || isDirectory) && std::regex_match(prefix, rule.pattern)) ignored = !rule.negate;
         }
     }
@@ -91,7 +127,15 @@ std::vector<std::string> collectFiles(const std::filesystem::path& root, const I
     if (!std::filesystem::exists(root, error)) throw std::runtime_error("No such directory: " + root.string());
     if (!std::filesystem::is_directory(root, error)) throw std::runtime_error("Not a directory: " + root.string());
     std::vector<std::string> files;
-    walk(root, IgnoreRules(), overrides, files);
+    walk(root.string(), std::filesystem::absolute(root).lexically_normal(), IgnoreRules(), overrides, files);
     std::sort(files.begin(), files.end());
     return files;
+}
+
+unsigned char entryType(int dirFd, const std::string& dir, const char* name, unsigned char type) {
+    if (type != DT_UNKNOWN) return type;
+    struct stat st{};
+    if (::fstatat(dirFd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+        throw std::filesystem::filesystem_error("Cannot stat", join(dir, name), std::error_code(errno, std::generic_category()));
+    return S_ISLNK(st.st_mode) ? DT_LNK : S_ISDIR(st.st_mode) ? DT_DIR : S_ISREG(st.st_mode) ? DT_REG : DT_UNKNOWN;
 }

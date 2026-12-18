@@ -2,6 +2,9 @@
 #include "../core/searchSession.h"
 #include <filesystem>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <dirent.h>
+#include <fcntl.h>
 
 namespace {
 struct TempDir {
@@ -176,3 +179,71 @@ TEST(Session_IdentSeamsMatchUnsplit) {
             EXPECT_TRUE(key(SearchSession().scan(options, words)) == whole);
         }
 }
+
+// The POSIX walk lists what the std::filesystem walk listed, spelled the same way:
+// symlinks, special files and Scout's directories are skipped, trailing slashes and "." roots kept.
+TEST(Walk_MatchesFilesystemReference) {
+    TempDir dir;
+    const auto& root = dir.path;
+    std::filesystem::create_directories(root / "a" / "b" / "c");
+    std::filesystem::create_directories(root / ".git" / "objects");
+    std::filesystem::create_directories(root / ".cache");
+    std::filesystem::create_directories(root / "ignored");
+    { std::ofstream f(root / ".gitignore"); f << "ignored/\n*.tmp\n"; }
+    for (auto file : {"top.txt", "a/x.cpp", "a/b/y.tmp", "a/b/c/z", ".hidden", ".git/objects/o", ".cache/k", "ignored/i"}) { std::ofstream f(root / file); f << "x"; }
+    std::filesystem::create_symlink(root / "top.txt", root / "a" / "link.txt");
+    std::filesystem::create_directory_symlink(root / "a", root / "dirlink");
+    mkfifo((root / "a" / "fifo").c_str(), 0600);
+    const auto reference = [](const std::filesystem::path& start, bool rules = true) {
+        std::vector<std::string> out;
+        for (auto it = std::filesystem::recursive_directory_iterator(start); it != std::filesystem::recursive_directory_iterator(); ++it) {
+            const auto name = it->path().filename().string();
+            if (it->is_symlink() || name == ".git" || name == ".cache" || name == ".match_index" || (rules && name == "ignored")) { if (it->is_directory() && !it->is_symlink()) it.disable_recursion_pending(); continue; }
+            if (it->is_regular_file() && (!rules || it->path().extension() != ".tmp")) out.push_back(it->path().string());
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    EXPECT_TRUE(collectFiles(root) == reference(root));
+    EXPECT_TRUE(collectFiles(root.string() + "/") == reference(root.string() + "/"));
+    const auto cwd = std::filesystem::current_path();
+    std::filesystem::current_path(root / "a");
+    EXPECT_TRUE(collectFiles(".") == reference(".", false));  // the root's .gitignore is above this walk
+    EXPECT_TRUE(collectFiles("./b") == reference("./b", false));
+    std::filesystem::current_path(cwd);
+}
+
+// A relative root and a nested .gitignore with a negation: the walk spells paths from the root as
+// given and applies each directory's rules below it only.
+TEST(Walk_ResolvesUnknownEntryTypes) {
+    TempDir dir;
+    std::filesystem::create_directories(dir.path / "d");
+    { std::ofstream f(dir.path / "f"); f << "x"; }
+    std::filesystem::create_symlink(dir.path / "f", dir.path / "l");
+    EXPECT_EQ(::mkfifo((dir.path / "p").c_str(), 0600), 0);
+    const int fd = ::open(dir.path.c_str(), O_RDONLY | O_DIRECTORY);
+    const std::string base = dir.path.string();
+    EXPECT_EQ(int(entryType(fd, base, "f", DT_UNKNOWN)), int(DT_REG));
+    EXPECT_EQ(int(entryType(fd, base, "d", DT_UNKNOWN)), int(DT_DIR));
+    EXPECT_EQ(int(entryType(fd, base, "l", DT_UNKNOWN)), int(DT_LNK));
+    EXPECT_EQ(int(entryType(fd, base, "p", DT_UNKNOWN)), int(DT_UNKNOWN));
+    EXPECT_EQ(int(entryType(fd, base, "f", DT_DIR)), int(DT_DIR));
+    bool vanished = false;
+    try { entryType(fd, base, "gone", DT_UNKNOWN); }
+    catch (const std::filesystem::filesystem_error& error) { vanished = error.code() == std::errc::no_such_file_or_directory; }
+    EXPECT_TRUE(vanished);
+    ::close(fd);
+}
+
+TEST(Walk_RelativeRootWithNestedNegation) {
+    TempDir dir;
+    std::filesystem::create_directories(dir.path / "src" / "logs");
+    { std::ofstream f(dir.path / "src" / "logs" / ".gitignore"); f << "*.log\n!keep.log\n"; }
+    for (auto file : {"src/a.log", "src/logs/drop.log", "src/logs/keep.log", "src/logs/x.txt"}) { std::ofstream f(dir.path / file); f << "x"; }
+    const auto cwd = std::filesystem::current_path();
+    std::filesystem::current_path(dir.path);
+    const std::vector<std::string> expected = {"./src/a.log", "./src/logs/.gitignore", "./src/logs/keep.log", "./src/logs/x.txt"};
+    EXPECT_TRUE(collectFiles(".") == expected);
+    std::filesystem::current_path(cwd);
+}
+

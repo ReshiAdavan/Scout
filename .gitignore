@@ -34,7 +34,8 @@
 # Other
 mfind/data/*
 mfind/mfind
-.vscode/
+.vscode/*
+!.vscode/extensions.json
 # Local test and cache artifacts
 mfind/run_tests
 .cache/

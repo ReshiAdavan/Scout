@@ -34,17 +34,25 @@ public:
         std::sort(byString.begin(), byString.end(), [&](uint32_t a, uint32_t b) { return words[a] < words[b]; });
         rank.resize(words.size());
         for (uint32_t r = 0; r < byString.size(); ++r) rank[byString[r]] = r;
+        // Counting keys: keyword indices, or rule indices when a profile labels matches.
         labels.resize(words.size());
-        if (!options.rules.empty()) {
+        if (options.rules.empty()) keyNames = words;
+        else {
             std::unordered_map<std::string, std::vector<size_t>> byPattern;
             for (size_t i = 0; i < words.size(); ++i) byPattern[words[i]].push_back(i);
-            for (const auto& rule : options.rules) {
-                auto found = byPattern.find(rule.pattern);
-                if (found != byPattern.end()) for (size_t i : found->second) labels[i].push_back(&rule);
+            for (uint32_t r = 0; r < options.rules.size(); ++r) {
+                keyNames.push_back(options.rules[r].id);
+                auto found = byPattern.find(options.rules[r].pattern);
+                if (found != byPattern.end()) for (size_t i : found->second) labels[i].push_back(r);
             }
         }
-        if (options.rules.empty()) for (const auto& word : words) totals.keywords[word] = 0;
-        else for (const auto& rule : options.rules) totals.keywords[rule.id] = 0;
+        std::unordered_map<std::string, uint32_t> keyIndex;
+        for (uint32_t k = 0; k < keyNames.size(); ++k) keyIndex.emplace(keyNames[k], k);
+        for (const auto& id : options.requireAll.empty() ? options.requireAny : options.requireAll) {
+            auto found = keyIndex.find(id);
+            if (found != keyIndex.end()) requiredKey[id] = found->second;
+        }
+        keyOccurrences.assign(keyNames.size(), 0); keyFiles.assign(keyNames.size(), 0);
     }
 
     void begin(const std::vector<std::string>& paths) override {
@@ -63,13 +71,22 @@ public:
         for (auto& part : found.hits) hits.insert(hits.end(), part.begin(), part.end());
         select(hits);
         // Profile labels and --require-* predicates, as runRound applies them after selection.
-        std::map<std::string, size_t> counts;  // id -> records in this file
+        // Counts go into a per-thread dense array; only the keys this file touched are reset.
+        thread_local std::vector<size_t> dense;
+        if (dense.size() < keyNames.size()) dense.resize(keyNames.size(), 0);
+        std::vector<std::pair<uint32_t, size_t>> counts;  // key -> records in this file
         size_t records = 0;
+        const auto count = [&](uint32_t key) { if (dense[key]++ == 0) counts.emplace_back(key, 0); ++records; };
         for (const auto& hit : hits) {
-            if (options.rules.empty()) { ++counts[words[hit.id]]; ++records; }
-            else for (const auto* rule : labels[hit.id]) { ++counts[rule->id]; ++records; }
+            if (options.rules.empty()) count(hit.id);
+            else for (uint32_t rule : labels[hit.id]) count(rule);
         }
-        if (!passesRequired(options, [&](const std::string& id) { return counts.count(id) > 0; })) { complete(index, {}, {}); return; }
+        const bool accept = passesRequired(options, [&](const std::string& id) {
+            const auto key = requiredKey.find(id);
+            return key != requiredKey.end() && dense[key->second] > 0;
+        });
+        for (auto& entry : counts) { entry.second = dense[entry.first]; dense[entry.first] = 0; }
+        if (!accept) { complete(index, {}, {}); return; }
         if (!records) { complete(index, {}, {}); return; }
         std::vector<std::string> out;
         const std::string& path = files[index];
@@ -102,16 +119,26 @@ public:
         std::fflush(stdout);
         return totals.occurrences;
     }
-    const StatisticsTotals& statistics() const { return totals; }
+    StatisticsTotals statistics() const {
+        StatisticsTotals out; out.occurrences = totals.occurrences; out.files = totals.files;
+        for (size_t k = 0; k < keyNames.size(); ++k) {
+            out.keywords[keyNames[k]] = keyOccurrences[k];
+            if (keyFiles[k]) out.keywordFiles[keyNames[k]] = keyFiles[k];
+        }
+        return out;
+    }
 
 private:
     bool begun = false;
-    struct FileTotals { size_t records = 0; std::map<std::string, size_t> counts; };
+    struct FileTotals { size_t records = 0; std::vector<std::pair<uint32_t, size_t>> counts; };
     const Options& options;
     const std::vector<std::string>& words;
     bool color = false, summary = false, ranges = false;
     std::vector<uint32_t> rank;
-    std::vector<std::vector<const KeywordRule*>> labels;
+    std::vector<std::vector<uint32_t>> labels;  // keyword -> rules that label it
+    std::vector<std::string> keyNames;
+    std::unordered_map<std::string, uint32_t> requiredKey;  // --require-* id -> key
+    std::vector<size_t> keyOccurrences, keyFiles;
     std::vector<std::string> files;
     static constexpr size_t maxPendingBytes = size_t(16) << 20;
     std::mutex mutex;
@@ -188,8 +215,8 @@ private:
                     m.endLine = endWalker.line; m.endCharacter = endWalker.character;
                 }
                 if (options.rules.empty()) { if (json) out += ','; appendRecord(out, m, options.format, color); }
-                else for (const auto* rule : labels[hit.id]) {
-                    m.id = rule->id; m.tag = rule->tag;
+                else for (uint32_t r : labels[hit.id]) {
+                    m.id = options.rules[r].id; m.tag = options.rules[r].tag;
                     if (json) out += ',';
                     appendRecord(out, m, options.format, color);
                 }
@@ -206,7 +233,7 @@ private:
         if (fileTotals.records) {
             totals.occurrences += fileTotals.records;
             totals.files[files[index]] = fileTotals.records;
-            for (const auto& count : fileTotals.counts) { totals.keywords[count.first] += count.second; ++totals.keywordFiles[count.first]; }
+            for (const auto& count : fileTotals.counts) { keyOccurrences[count.first] += count.second; ++keyFiles[count.first]; }
         }
         for (const auto& chunk : out) pendingBytes += chunk.size();
         pending[index] = std::move(out); ready[index] = 1;

@@ -40,3 +40,4 @@ mfind/mfind
 mfind/run_tests
 .cache/
 mfind/.version
+bench/keywords/id*.txt

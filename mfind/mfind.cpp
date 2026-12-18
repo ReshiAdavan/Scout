@@ -10,6 +10,8 @@
 #define SCOUT_VERSION "dev"  // set by the Makefile from the git tag
 #endif
 #include <csignal>
+#include <cstdlib>
+#include <cstdio>
 #include <chrono>
 #include <thread>
 #include <unistd.h>
@@ -109,7 +111,9 @@ int main(int argc, char** argv) {
             }
             if (options.stats) printStatisticsTotals(printer.statistics(), session,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
-            return records ? 0 : 1;
+            // Skips tearing down the matcher and buffers; leak checkers do not cover this path.
+            std::cout.flush(); std::fflush(stdout); std::cerr.flush();
+            std::_Exit(records ? 0 : 1);
         }
         std::string configError;
         bool firstRound = true;

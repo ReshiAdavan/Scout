@@ -1,6 +1,18 @@
 #pragma once
 #include "../core/match.h"
 #include <map>
+// Match-mode selection over one file's matches sorted by start, then longest first.
+struct Selection {
+    bool perStart;
+    bool first = true;
+    size_t lastStart = 0, end = 0;
+    bool keep(size_t start, size_t length) {
+        if (!first && (perStart ? start == lastStart : start < end)) return false;
+        first = false; lastStart = start; end = start + length;
+        return true;
+    }
+};
+
 inline std::vector<Match> selectMatches(std::vector<Match> matches, const std::string& mode,
                                        const std::vector<std::string>& keywords) {
     if (mode == "all") return matches;
@@ -13,12 +25,12 @@ inline std::vector<Match> selectMatches(std::vector<Match> matches, const std::s
         return order.at(a.keyword) < order.at(b.keyword);
     });
     std::vector<Match> selected;
-    std::string file; size_t lastStart = 0, end = 0; bool first = true;
+    const bool perStart = mode == "longest-per-start";
+    Selection selection{perStart};
+    const std::string* file = nullptr;
     for (const auto& match : matches) {
-        if (first || match.file != file || (mode == "longest-per-start" ? match.byteOffset != lastStart : match.byteOffset >= end)) {
-            selected.push_back(match); file = match.file; lastStart = match.byteOffset;
-            end = match.byteOffset + matchLength(match); first = false;
-        }
+        if (!file || match.file != *file) { selection = Selection{perStart}; file = &match.file; }
+        if (selection.keep(match.byteOffset, matchLength(match))) selected.push_back(match);
     }
     return selected;
 }

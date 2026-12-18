@@ -5,9 +5,11 @@
 #include <sstream>
 #include <unistd.h>
 #include "unicode.h"
-inline std::string jsonString(const std::string& value) {
+// Formatting appends to a caller's buffer, so the streaming printer (SC-38) and printResults
+// share one implementation and a record costs no temporary strings.
+inline void appendJsonString(std::string& out, const std::string& value) {
     static const char hex[] = "0123456789abcdef";
-    std::string out; out.reserve(value.size() + 2); out += '"';
+    out += '"';
     for (size_t i = 0; i < value.size();) {
         unsigned char c = value[i];
         if (c >= 32 && c < 0x80 && c != '"' && c != '\\') { out += static_cast<char>(c); ++i; continue; }
@@ -17,22 +19,27 @@ inline std::string jsonString(const std::string& value) {
         else { out.append(value, i, n); i += n; }
     }
     out += '"';
-    return out;
 }
+inline std::string jsonString(const std::string& value) { std::string out; out.reserve(value.size() + 2); appendJsonString(out, value); return out; }
 // Keeps one record per line in the text format: control characters in context are shown escaped.
-inline std::string escapeControl(const std::string& value) {
-    std::string out; out.reserve(value.size());
+inline void appendEscapedControl(std::string& out, const std::string& value) {
     for (unsigned char c : value) {
         if (c == '\n') out += "\\n"; else if (c == '\r') out += "\\r"; else if (c == '\t') out += ' ';
         else if (c < 32 || c == 127) { static const char hex[] = "0123456789abcdef"; out += "\\x"; out += hex[c >> 4]; out += hex[c & 15]; }
         else out += static_cast<char>(c);
     }
-    return out;
 }
-inline std::string csvString(const std::string& value) {
-    std::string out = "\"";
+inline std::string escapeControl(const std::string& value) { std::string out; out.reserve(value.size()); appendEscapedControl(out, value); return out; }
+inline void appendCsv(std::string& out, const std::string& value) {
+    out += '"';
     for (char c : value) { out += c; if (c == '"') out += '"'; }
-    return out + '"';
+    out += '"';
+}
+inline std::string csvString(const std::string& value) { std::string out; appendCsv(out, value); return out; }
+inline void appendNumber(std::string& out, size_t value) {
+    char digits[24]; size_t n = 0;
+    do { digits[n++] = char('0' + value % 10); value /= 10; } while (value);
+    while (n) out += digits[--n];
 }
 // 0-based line and UTF-16 character range for editors (LSP convention); null when the
 // file is not valid UTF-8 up to the match, since editor columns would be ambiguous.
@@ -41,12 +48,48 @@ inline std::string rangeJson(const Match& m) {
     return "{\"start\":{\"line\":" + std::to_string(m.startLine) + ",\"character\":" + std::to_string(m.startCharacter) +
            "},\"end\":{\"line\":" + std::to_string(m.endLine) + ",\"character\":" + std::to_string(m.endCharacter) + "}}";
 }
-inline std::string matchJson(const Match& m) {
-    return "{\"id\":" + jsonString(m.id.empty() ? m.keyword : m.id) + ",\"tag\":" + jsonString(m.tag) + ",\"file\":" + jsonString(m.file) + ",\"keyword\":" + jsonString(m.keyword) +
-           ",\"byteOffset\":" + std::to_string(m.byteOffset) + ",\"line\":" + std::to_string(m.line) +
-           ",\"column\":" + std::to_string(m.column) + ",\"text\":" + jsonString(m.text) +
-           ",\"context\":" + jsonString(m.context) + ",\"range\":" + rangeJson(m) + "}";
+inline void appendMatchJson(std::string& out, const Match& m) {
+    out += "{\"id\":"; appendJsonString(out, m.id.empty() ? m.keyword : m.id);
+    out += ",\"tag\":"; appendJsonString(out, m.tag);
+    out += ",\"file\":"; appendJsonString(out, m.file);
+    out += ",\"keyword\":"; appendJsonString(out, m.keyword);
+    out += ",\"byteOffset\":"; appendNumber(out, m.byteOffset);
+    out += ",\"line\":"; appendNumber(out, m.line);
+    out += ",\"column\":"; appendNumber(out, m.column);
+    out += ",\"text\":"; appendJsonString(out, m.text);
+    out += ",\"context\":"; appendJsonString(out, m.context);
+    out += ",\"range\":";
+    if (!m.validUtf8) out += "null";
+    else {
+        out += "{\"start\":{\"line\":"; appendNumber(out, m.startLine); out += ",\"character\":"; appendNumber(out, m.startCharacter);
+        out += "},\"end\":{\"line\":"; appendNumber(out, m.endLine); out += ",\"character\":"; appendNumber(out, m.endCharacter); out += "}}";
+    }
+    out += '}';
 }
+inline std::string matchJson(const Match& m) { std::string out; appendMatchJson(out, m); return out; }
+// One record of the text, editor, jsonl or csv formats, with its newline, or one json array element
+// without a separator.
+inline void appendRecord(std::string& out, const Match& m, const std::string& format, bool color) {
+    if (format == "json") appendMatchJson(out, m);
+    else if (format == "jsonl") { appendMatchJson(out, m); out += '\n'; }
+    else if (format == "csv") {
+        appendCsv(out, m.file); out += ','; appendCsv(out, m.keyword); out += ','; appendNumber(out, m.byteOffset); out += ',';
+        appendNumber(out, m.line); out += ','; appendNumber(out, m.column); out += ','; appendCsv(out, m.text); out += ',';
+        appendCsv(out, m.context); out += ','; appendCsv(out, m.id.empty() ? m.keyword : m.id); out += ','; appendCsv(out, m.tag); out += '\n';
+    } else if (format == "editor") {
+        out += m.file; out += ':'; appendNumber(out, m.line); out += ':'; appendNumber(out, m.column); out += ':'; out += m.text; out += '\n';
+    } else {
+        out += m.file; out += ':'; appendNumber(out, m.line); out += ':'; appendNumber(out, m.column); out += " | ";
+        if (color) out += "\033[36m";
+        out += m.keyword;
+        if (color) out += "\033[0m";
+        out += " | "; appendEscapedControl(out, m.context); out += '\n';
+    }
+}
+inline const char* recordsHeader(const std::string& format) {
+    return format == "json" ? "{\"matches\":[" : format == "csv" ? "file,keyword,byteOffset,line,column,text,context,id,tag\n" : "";
+}
+inline const char* recordsFooter(const std::string& format) { return format == "json" ? "]}\n" : ""; }
 inline std::string fileUri(const std::string& path) {
     std::ostringstream out; out << "file://";
     for (unsigned char c : std::filesystem::absolute(path).lexically_normal().generic_string()) {
@@ -67,16 +110,13 @@ inline void printResults(const std::vector<Match>& matches, const Options& optio
         std::vector<std::string> locations; for (const auto& m : matches) locations.push_back(locationJson(m));
         out << '['; for (size_t i = 0; i < locations.size(); ++i) { if (i) out << ','; out << locations[i]; } out << "]\n"; out.flush(); return;
     }
-    if (options.format == "json") out << "{\"matches\":[";
-    if (options.format == "csv") out << "file,keyword,byteOffset,line,column,text,context,id,tag\n";
+    std::string buffer = recordsHeader(options.format);
     for (size_t i = 0; i < matches.size(); ++i) {
-        const auto& m = matches[i];
-        if (options.format == "json") { if (i) out << ','; out << matchJson(m); }
-        else if (options.format == "jsonl") out << matchJson(m) << '\n';
-        else if (options.format == "csv") out << csvString(m.file) << ',' << csvString(m.keyword) << ',' << m.byteOffset << ',' << m.line << ',' << m.column << ',' << csvString(m.text) << ',' << csvString(m.context) << ',' << csvString(m.id.empty() ? m.keyword : m.id) << ',' << csvString(m.tag) << '\n';
-        else if (options.format == "editor") out << m.file << ':' << m.line << ':' << m.column << ':' << m.text << '\n';
-        else out << m.file << ':' << m.line << ':' << m.column << " | " << (color ? "\033[36m" : "") << m.keyword << (color ? "\033[0m" : "") << " | " << escapeControl(m.context) << '\n';
+        if (options.format == "json" && i) buffer += ',';
+        appendRecord(buffer, matches[i], options.format, color);
+        if (buffer.size() > (1 << 20)) { out.write(buffer.data(), std::streamsize(buffer.size())); buffer.clear(); }
     }
-    if (options.format == "json") out << "]}\n";
+    buffer += recordsFooter(options.format);
+    out.write(buffer.data(), std::streamsize(buffer.size()));
     out.flush();
 }

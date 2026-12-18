@@ -16,6 +16,7 @@
 #include "helpers/configReload.h"
 #include "helpers/pretty.h"
 #include "helpers/browse.h"
+#include "helpers/stream.h"
 volatile std::sig_atomic_t running = 1;
 void signalHandler(int) { running = 0; }
 int main(int argc, char** argv) {
@@ -86,6 +87,30 @@ int main(int argc, char** argv) {
         Config active = loadConfig(argc, argv, false);
         options = active.options;
         session.detail = SearchSession::Detail::forOptions(options);
+        // One-shot searches stream records as files finish instead of collecting them.
+        // LSP output is a single array of locations, and pretty output groups by file with
+        // a footer, so both keep the collected path.
+        if (!options.watch && options.cache.empty() && options.format != "lsp" &&
+            (options.format != "pretty" || options.countOnly || options.filesOnly)) {
+            const auto started = std::chrono::steady_clock::now();
+            queryFiles({}, options, active.words);  // reject unknown --require-* IDs before printing anything
+            StreamPrinter printer(options, active.words);
+            session.stream = &printer;
+            // On an error the files before it are already printed: close the document so the
+            // output stays well-formed, and exit 2 so the caller knows it is incomplete.
+            try { session.scan(options, active.words); }
+            catch (...) { printer.finish(); throw; }
+            const size_t records = printer.finish();
+            if (!session.oversizedFiles.empty()) {
+                std::cerr << "mfind: skipped " << session.oversizedFiles.size() << " file(s) larger than --max-file-mb "
+                          << options.maxFileBytes / (1024 * 1024) << ':';
+                for (const auto& file : session.oversizedFiles) std::cerr << ' ' << file;
+                std::cerr << '\n';
+            }
+            if (options.stats) printStatisticsTotals(printer.statistics(), session,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+            return records ? 0 : 1;
+        }
         std::string configError;
         bool firstRound = true;
         fswatch::Gate gate;

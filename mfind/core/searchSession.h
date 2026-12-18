@@ -179,6 +179,16 @@ class SearchSession {
         struct Hit { size_t start, end; uint32_t id; };
         std::vector<std::vector<Hit>> hits(slices);  // per slice, by original start
         const auto byStart = [](const Hit& a, const Hit& b) { return a.start != b.start ? a.start < b.start : a.id < b.id; };
+        // -l needs one hit: scan slices in order, a batch of `threads` at a time, and stop after a batch with a hit.
+        const auto eachSlice = [&](auto&& scanSlice) {
+            if (!detail.firstOnly) { parallelFor(slices, threads, scanSlice); return; }
+            const size_t batch = std::max<size_t>(1, threads);
+            for (size_t first = 0; first < slices; first += batch) {
+                const size_t count = std::min(batch, slices - first);
+                parallelFor(count, threads, [&](size_t k) { scanSlice(first + k); });
+                for (size_t i = first; i < first + count; ++i) if (!hits[i].empty()) return;
+            }
+        };
         if (!patterns.empty()) {
             if (normalizes(kind, options.ignoreCase)) {
                 std::vector<tok::Normalized> storage;
@@ -199,7 +209,7 @@ class SearchSession {
                     const size_t p = size_t(std::upper_bound(partStart.begin(), partStart.begin() + slices, g) - partStart.begin()) - 1;
                     return std::make_pair(p, g - partStart[p]);
                 };
-                parallelFor(slices, threads, [&](size_t i) {
+                eachSlice([&](size_t i) {
                     const auto& part = parts[i];
                     std::vector<Hit> found;  // local for the same false-sharing reason
                     const auto accept = [&](size_t g, uint32_t id) {
@@ -207,22 +217,25 @@ class SearchSession {
                         const size_t s = parts[first.first].from(first.second), e = parts[last.first].to(last.second);
                         if (tok::acceptSpan(kind, text, s, e, options.wholeWord, options.subword)) found.push_back({s, e, id});
                     };
-                    ac.scan(part.text.data(), part.text.size(), [&](size_t k, uint32_t id) { accept(partStart[i] + k, id); });
+                    ac.scan(part.text.data(), part.text.size(), [&](size_t k, uint32_t id) {
+                        accept(partStart[i] + k, id); return !(detail.firstOnly && !found.empty());
+                    });
                     // Seam: matches that start near the end of this part and continue into later parts.
-                    if (i + 1 < slices && maxLen > 1 && !part.text.empty()) {
+                    if (i + 1 < slices && maxLen > 1 && !part.text.empty() && !(detail.firstOnly && !found.empty())) {
                         const size_t tail = std::min(maxLen - 1, part.text.size()), want = tail + maxLen - 1;
                         std::string seam = part.text.substr(part.text.size() - tail);
                         for (size_t q = i + 1; q < slices && seam.size() < want; ++q) seam.append(parts[q].text, 0, want - seam.size());
                         const size_t base = partStart[i + 1] - tail;
                         ac.scan(seam.data(), seam.size(), [&](size_t k, uint32_t id) {
                             if (k < tail && k + patterns[id].size() > tail) accept(base + k, id);
+                            return !(detail.firstOnly && !found.empty());
                         });
                     }
                     std::sort(found.begin(), found.end(), byStart);
                     hits[i] = std::move(found);
                 });
             } else {
-                parallelFor(slices, threads, [&](size_t i) {
+                eachSlice([&](size_t i) {
                     const size_t s = bounds[i], e = bounds[i + 1];
                     if (s == e) return;
                     // Scan past the slice end far enough to finish any match that starts inside it.
@@ -231,6 +244,7 @@ class SearchSession {
                     ac.scan(text.data() + s, stop - s, [&](size_t k, uint32_t id) {
                         const size_t start = s + k, end = start + patterns[id].size();
                         if (start < e && tok::acceptSpan(kind, text, start, end, options.wholeWord, options.subword)) found.push_back({start, end, id});
+                        return !(detail.firstOnly && !found.empty());
                     });
                     std::sort(found.begin(), found.end(), byStart);
                     hits[i] = std::move(found);
@@ -239,6 +253,15 @@ class SearchSession {
         }
         size_t total = 0; for (const auto& h : hits) total += h.size();
         if (!total) return {};
+        if (!detail.locations) {
+            std::vector<Match> matches; matches.reserve(total);
+            for (const auto& part : hits) for (const auto& hit : part) {
+                Match m; m.file = file; m.byteOffset = hit.start; m.keyword = matcherWords[hit.id];
+                if (hit.end - hit.start != m.keyword.size()) m.length = hit.end - hit.start;
+                matches.push_back(std::move(m));
+            }
+            return matches;
+        }
         // Line/column (\n lines, byte columns) and range-walk state at each slice start.
         struct Start { size_t line = 1, lineStart = 0; RangeWalker walker; };
         std::vector<Start> starts(slices);
@@ -252,7 +275,7 @@ class SearchSession {
                     if (!nl) break;
                     pos = static_cast<const char*>(nl) - text.data(); sum.lastNewline = pos; ++sum.newlines; ++pos;
                 }
-                sum.walk.pos = bounds[i]; sum.walk.advanceTo(text, bounds[i + 1]);
+                if (detail.ranges) { sum.walk.pos = bounds[i]; sum.walk.advanceTo(text, bounds[i + 1]); }
                 sums[i] = sum;
             });
             for (size_t i = 1; i < slices; ++i) {
@@ -284,7 +307,7 @@ class SearchSession {
                 if (length != word.size()) m.length = length;
                 matches.push_back(std::move(m));
             }
-            annotateRanges(matches, text, starts[i].walker);
+            if (detail.ranges) annotateRanges(matches, text, starts[i].walker);
             built[i] = std::move(matches);
         });
         if (slices == 1) return std::move(built[0]);
@@ -293,10 +316,32 @@ class SearchSession {
         return matches;
     }
 public:
+    // What each match needs. The defaults keep everything, which watch, browse and --cache rely on.
+    struct Detail {
+        bool retain = true;      // fingerprint files and keep results for the next round or the cache
+        bool locations = true;   // line, column, context and matched text
+        bool ranges = true;      // UTF-16 editor ranges (json, jsonl, lsp)
+        bool firstOnly = false;  // one match per file is enough (--files-with-matches)
+
+        bool reduced() const { return !locations || !ranges || firstOnly; }
+
+        static Detail forOptions(const Options& options) {
+            Detail detail;
+            if (options.watch || options.browse || !options.cache.empty()) return detail;
+            const bool summary = options.countOnly || options.filesOnly;
+            const bool editorRanges = options.format == "json" || options.format == "jsonl" || options.format == "lsp";
+            detail.retain = false;
+            detail.locations = !summary;
+            detail.ranges = !summary && editorRanges;
+            detail.firstOnly = options.filesOnly && options.requireAll.empty() && options.requireAny.empty() && !options.stats;
+            return detail;
+        }
+    } detail;
     size_t matcherBuilds = 0;
     std::vector<std::string> oversizedFiles;  // skipped this round for --max-file-mb, sorted
     size_t readFiles = 0, readBytes = 0, scannedFiles = 0, cacheHits = 0, scannedBytes = 0, retainedBytes = 0, evictedFiles = 0;
     std::vector<Match> scan(const Options& options, const std::vector<std::string>& words) try {
+        if (detail.retain && detail.reduced()) throw std::logic_error("SearchSession: reduced match detail cannot be retained");
         readFiles = readBytes = scannedFiles = cacheHits = scannedBytes = 0;
         oversizedFiles.clear();
         cachesafety::validateDestination(options.cache, {options.keywords, options.config});
@@ -338,12 +383,12 @@ public:
         // Reads, fingerprints and (if changed) matches file i, using `threads` for one large file.
         auto process = [&](size_t i, std::string& buffer, tok::Normalized& normalized, size_t threads) {
             const auto& file = files[i];
-            auto cached = entries.find(file);
+            auto cached = detail.retain ? entries.find(file) : entries.end();
             const auto readStart = std::chrono::system_clock::now();
             slots[i].stat = readSnapshot(file, buffer, threads);
             slots[i].trusted = trustedStat(slots[i].stat, readStart);
             slots[i].read = true;
-            const uint64_t hash = fingerprintBytes(buffer.data(), buffer.size(), threads);
+            const uint64_t hash = detail.retain ? fingerprintBytes(buffer.data(), buffer.size(), threads) : 0;
             if (cached != entries.end() && cached->second.hash == hash) { slots[i].hit = true; return; }
             slots[i].scanned = true; slots[i].bytes = buffer.size();
             slots[i].entry = Entry{hash, matchBuffer(file, buffer, ac, kind, options, normalized, threads), slots[i].trusted};
@@ -355,7 +400,7 @@ public:
             for (size_t i; !failed && (i = next.fetch_add(1)) < files.size();) {
                 try {
                     const auto& file = files[i];
-                    auto cached = entries.find(file);
+                    auto cached = detail.retain ? entries.find(file) : entries.end();
                     // Stat pre-check: an unchanged file version is not read at all (unless --verify-content).
                     const FileStat current = statFile(file);
                     // Oversized files are never read: memory per worker stays bounded by --max-file-mb.
@@ -395,7 +440,11 @@ public:
             if (entries.count(files[i])) rebuilt.insert(files[i]);  // changed content, not a rescan after eviction
             entries[files[i]] = std::move(slots[i].entry);
         }
-        for (const auto& entry : entries) results.insert(results.end(), entry.second.matches.begin(), entry.second.matches.end());
+        if (detail.retain) for (const auto& entry : entries) results.insert(results.end(), entry.second.matches.begin(), entry.second.matches.end());
+        else {  // nothing is kept for a later round: move the results out instead of copying them
+            for (auto& entry : entries) std::move(entry.second.matches.begin(), entry.second.matches.end(), std::back_inserter(results));
+            entries.clear();
+        }
         std::sort(results.begin(), results.end(), [](const Match& a, const Match& b) {
             return std::tie(a.file, a.byteOffset, a.keyword) < std::tie(b.file, b.byteOffset, b.keyword);
         });

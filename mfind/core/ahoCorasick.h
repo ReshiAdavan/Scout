@@ -16,6 +16,7 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -97,7 +98,7 @@ public:
     }
 
     // Hot path: emit(start, patternId) for every match in data[0, size).
-    // Matches are emitted in order of their end offset.
+    // Matches are emitted in order of their end offset. If emit returns bool, false stops the scan.
     template <class Emit>
     void scan(const char* data, size_t size, Emit&& emit) const {
         if (!built) throw std::logic_error("AhoCorasick::build() must be called before scanning");
@@ -110,7 +111,11 @@ public:
             const uint32_t first = starts[state], last = starts[state + 1];
             for (uint32_t k = first; k < last; ++k) {
                 const uint32_t id = outIds[k];
-                emit(i + 1 - keywords[id].size(), id);
+                using Result = decltype(emit(size_t{}, uint32_t{}));
+                static_assert(std::is_void_v<Result> || std::is_same_v<Result, bool>, "emit returns void, or bool to stop");
+                if constexpr (std::is_same_v<Result, bool>) {
+                    if (!emit(i + 1 - keywords[id].size(), id)) return;
+                } else emit(i + 1 - keywords[id].size(), id);
             }
         }
     }

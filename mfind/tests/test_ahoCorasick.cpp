@@ -122,3 +122,16 @@ TEST(AhoCorasick_DenseTableMatchesNaiveSearch) {
         EXPECT_TRUE(actual == expected);
     }
 }
+
+TEST(AhoCorasick_ScanStopsWhenEmitReturnsFalse) {
+    AhoCorasick ac;
+    ac.addKeyword("ab");
+    ac.addKeyword("b");
+    ac.build();
+    std::vector<std::pair<size_t, uint32_t>> seen;
+    ac.scan("xabxabxab", 9, [&](size_t start, uint32_t id) { seen.emplace_back(start, id); return seen.size() < 3; });
+    EXPECT_EQ(seen.size(), (size_t)3);  // "ab" at 1, "b" at 2, "ab" at 4, then stop
+    size_t all = 0;
+    ac.scan("xabxabxab", 9, [&](size_t, uint32_t) { ++all; });
+    EXPECT_EQ(all, (size_t)6);
+}

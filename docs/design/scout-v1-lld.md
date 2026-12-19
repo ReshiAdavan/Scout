@@ -1,6 +1,6 @@
 # Scout v1: low-level design
 
-**Status:** draft for review · **Owner:** Reshi · **Ticket:** SC-36 · **Describes:** `main` at `5bd0759` (after SC-31 to SC-35) with the SC-44 fixes (#44)
+**Status:** approved (2026-12-18) · **Owner:** Reshi · **Ticket:** SC-36 · **Describes:** `main` at `5bd0759` (after SC-31 to SC-35) with the SC-44 fixes (#44)
 
 This document describes how Scout works after SC-23 to SC-35, a state named **v1**: what each component does, the data it owns, how a search round flows, which invariants hold and where the limits are. Single decisions keep their own ADRs (ADR-001, outside the repository, and [ADR-002](../adrs/ADR-002-tokenizers.md)), and each change is written up in [`docs/changes/`](../changes/). Diagrams are Mermaid: GitHub renders them, and so does VS Code with the recommended *Markdown Preview Mermaid Support* extension.
 
